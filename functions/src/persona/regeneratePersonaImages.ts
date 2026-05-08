@@ -10,6 +10,7 @@ import {
   makeReplicateClient,
   runReplicateImage,
   savePersonaImage,
+  SensitiveContentError,
 } from "./personaImageGen.js";
 import {
   deletePersonaDerivedAssets,
@@ -65,22 +66,38 @@ export const regeneratePersonaImages = onCall(
     const cleanupPromise = deletePersonaDerivedAssets(uid);
 
     logger.info("regeneratePersonaImages: generating headshot + full body", {uid});
-    const [headshotBytes, fullBodyBytes] = await Promise.all([
-      runReplicateImage(replicate, {
-        prompt: buildHeadshotPrompt(persona),
-        aspectRatio: "1:1",
-        quality: "medium",
-        inputImages: [referenceInputURI],
-        uid,
-      }),
-      runReplicateImage(replicate, {
-        prompt: buildFullBodyPrompt(persona),
-        aspectRatio: "2:3",
-        quality: "medium",
-        inputImages: [referenceInputURI],
-        uid,
-      }),
-    ]);
+    let headshotBytes: Buffer;
+    let fullBodyBytes: Buffer;
+    try {
+      [headshotBytes, fullBodyBytes] = await Promise.all([
+        runReplicateImage(replicate, {
+          prompt: buildHeadshotPrompt(persona),
+          aspectRatio: "1:1",
+          quality: "medium",
+          inputImages: [referenceInputURI],
+          uid,
+        }),
+        runReplicateImage(replicate, {
+          prompt: buildFullBodyPrompt(persona),
+          aspectRatio: "2:3",
+          quality: "medium",
+          inputImages: [referenceInputURI],
+          uid,
+        }),
+      ]);
+    } catch (err) {
+      if (err instanceof SensitiveContentError) {
+        // The headshot/fullbody prompts only contain age + gender, so there's
+        // no user text to sanitize — the reference image itself is the input
+        // that got flagged. Surface a clear error to the client.
+        logger.warn("regeneratePersonaImages: sensitive content", {uid});
+        throw new HttpsError(
+          "failed-precondition",
+          "We couldn't regenerate this persona's images. Try again later."
+        );
+      }
+      throw err;
+    }
 
     await cleanupPromise;
 

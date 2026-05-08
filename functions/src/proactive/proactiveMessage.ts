@@ -106,6 +106,12 @@ function validate(raw: unknown): ProactiveMessageRequest {
     .map((m) => m.trim())
     .filter((m) => m.length > 0);
 
+  const personaSelfFactsRaw = Array.isArray(ctx.personaSelfFacts) ? ctx.personaSelfFacts : [];
+  const personaSelfFacts: string[] = personaSelfFactsRaw
+    .filter((m): m is string => typeof m === "string")
+    .map((m) => m.trim())
+    .filter((m) => m.length > 0);
+
   const localNowRaw = ctx.localNow;
   if (localNowRaw === null || typeof localNowRaw !== "object") {
     throw new HttpsError("invalid-argument", "context.localNow is required.");
@@ -123,6 +129,7 @@ function validate(raw: unknown): ProactiveMessageRequest {
       persona,
       history: history.slice(-MAX_HISTORY),
       memories,
+      personaSelfFacts,
       localNow: {iso, hour},
     },
   };
@@ -213,7 +220,8 @@ export const proactiveMessage = onCall(
       input.context.persona,
       claimed.archetype,
       livedEvent,
-      input.context.memories
+      input.context.memories,
+      input.context.personaSelfFacts ?? []
     );
 
     type Msg = {role: "system" | "user" | "assistant"; content: string};

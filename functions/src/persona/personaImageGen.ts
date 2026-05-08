@@ -18,6 +18,16 @@ export interface ReplicateRunOpts {
   uid: string;
 }
 
+// Thrown when gpt-image-2 flags input or output as sensitive (Replicate
+// error code E005). Callers can choose to sanitize-and-retry instead of
+// surfacing a generic failure.
+export class SensitiveContentError extends Error {
+  constructor(message = "Image generation flagged as sensitive content.") {
+    super(message);
+    this.name = "SensitiveContentError";
+  }
+}
+
 // useFileOutput:false — Replicate Node SDK ≥1.x returns FileOutput stream
 // objects by default; we want plain URL strings so the bytes-fetch path is
 // straightforward.
@@ -25,45 +35,107 @@ export function makeReplicateClient(token: string): Replicate {
   return new Replicate({auth: token, useFileOutput: false});
 }
 
+// Backoff schedule for transient errors. Total wall-clock added on the
+// failure path: ~6s before giving up. Onboarding callable timeout is 600s
+// so the headroom is generous.
+const TRANSIENT_RETRY_DELAYS_MS = [1_000, 2_000, 3_000];
+
+const TRANSIENT_PATTERNS: RegExp[] = [
+  /ECONNRESET/i,
+  /ECONNREFUSED/i,
+  /ETIMEDOUT/i,
+  /EAI_AGAIN/i,
+  /socket hang up/i,
+  /fetch failed/i,
+  /network error/i,
+  /timed?\s*out/i,
+  /\b(429|500|502|503|504)\b/,
+  /rate limit/i,
+  /temporarily unavailable/i,
+];
+
+function errorMessage(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  return String(err);
+}
+
+function isSensitiveContentError(err: unknown): boolean {
+  const msg = errorMessage(err);
+  return /\(E005\)/.test(msg) || /flagged as sensitive/i.test(msg);
+}
+
+function isTransientError(err: unknown): boolean {
+  if (isSensitiveContentError(err)) return false;
+  const msg = errorMessage(err);
+  return TRANSIENT_PATTERNS.some((rx) => rx.test(msg));
+}
+
 export async function runReplicateImage(
   replicate: Replicate,
   opts: ReplicateRunOpts
 ): Promise<Buffer> {
-  let outputs: unknown;
-  try {
-    outputs = await replicate.run(REPLICATE_MODEL, {
-      input: {
-        prompt: opts.prompt,
-        aspect_ratio: opts.aspectRatio,
-        quality: opts.quality,
-        output_format: "webp",
-        number_of_images: 1,
-        user_id: opts.uid,
-        ...(opts.inputImages && opts.inputImages.length > 0 ?
-          {input_images: opts.inputImages} :
-          {}),
-      },
-    });
-  } catch (err) {
-    logger.error("Replicate run failed", err);
-    throw new HttpsError("internal", "Image generation failed.");
+  const maxAttempts = TRANSIENT_RETRY_DELAYS_MS.length + 1;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const outputs = await replicate.run(REPLICATE_MODEL, {
+        input: {
+          prompt: opts.prompt,
+          aspect_ratio: opts.aspectRatio,
+          quality: opts.quality,
+          output_format: "webp",
+          number_of_images: 1,
+          user_id: opts.uid,
+          ...(opts.inputImages && opts.inputImages.length > 0 ?
+            {input_images: opts.inputImages} :
+            {}),
+        },
+      });
+      const urls = Array.isArray(outputs) ? outputs : [outputs];
+      const generatedURL = typeof urls[0] === "string" ? urls[0] : null;
+      if (!generatedURL) {
+        logger.error("Replicate returned no usable URL", {outputs});
+        throw new HttpsError("internal", "Replicate produced no image.");
+      }
+      return await fetchBytes(generatedURL);
+    } catch (err) {
+      if (isSensitiveContentError(err)) {
+        logger.warn("Replicate flagged content as sensitive", {
+          uid: opts.uid,
+          attempt,
+          err: errorMessage(err),
+        });
+        throw new SensitiveContentError();
+      }
+      if (isTransientError(err) && attempt < maxAttempts) {
+        const delayMs = TRANSIENT_RETRY_DELAYS_MS[attempt - 1];
+        logger.warn("Replicate transient error, retrying", {
+          uid: opts.uid,
+          attempt,
+          delayMs,
+          err: errorMessage(err),
+        });
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        continue;
+      }
+      logger.error("Replicate run failed", {
+        uid: opts.uid,
+        attempt,
+        err: errorMessage(err),
+      });
+      if (err instanceof HttpsError) throw err;
+      throw new HttpsError("internal", "Image generation failed.");
+    }
   }
-
-  const urls = Array.isArray(outputs) ? outputs : [outputs];
-  const generatedURL = typeof urls[0] === "string" ? urls[0] : null;
-  if (!generatedURL) {
-    logger.error("Replicate returned no usable URL", {outputs});
-    throw new HttpsError("internal", "Replicate produced no image.");
-  }
-  return fetchBytes(generatedURL);
+  throw new HttpsError("internal", "Image generation failed.");
 }
 
 async function fetchBytes(url: string): Promise<Buffer> {
   const res = await fetch(url);
   if (!res.ok) {
-    throw new HttpsError(
-      "internal",
-      `Failed to download generated image (${res.status}).`
+    // Plain Error (not HttpsError) so the outer retry loop can classify
+    // 5xx download failures as transient.
+    throw new Error(
+      `Failed to download generated image (status ${res.status}).`
     );
   }
   return Buffer.from(await res.arrayBuffer());

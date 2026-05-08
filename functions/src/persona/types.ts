@@ -45,13 +45,46 @@ export interface PersonaInput {
 // Generated once at onboarding so the persona has a coherent past life to
 // draw on (birthday, hometown, family, job, etc.). Lives on the persona doc;
 // folded into every chat turn's system prompt.
+//
+// Family / closeFriends are structured to force concrete names — the prior
+// free-text `family: string` shape allowed the generator to dodge with "she
+// has a close family", which then drove the chat model to refuse "what are
+// your parents' names" as if it were doxxing. Required name fields make
+// that failure mode unrepresentable.
+export interface PersonaParent {
+  name: string;
+  alive: boolean;
+  occupation: string;
+  relationship: string;
+}
+
+export interface PersonaSibling {
+  name: string;
+  age: number;
+  relationship: string;
+}
+
+export interface PersonaCloseFriend {
+  name: string;
+  howMet: string;
+}
+
+export interface PersonaFamily {
+  mother: PersonaParent;
+  father: PersonaParent;
+  siblings: PersonaSibling[];
+  extended: string;
+}
+
 export interface PersonaBackstory {
   birthday: string; // ISO 8601 "YYYY-MM-DD"
   birthplace: string;
   currentCity: string;
-  family: string;
+  family: PersonaFamily;
   education: string;
   career: string;
+  closeFriends: PersonaCloseFriend[];
+  currentRelationshipStatus: string;
   formativeMoments: string[];
   quirks: string[];
 }

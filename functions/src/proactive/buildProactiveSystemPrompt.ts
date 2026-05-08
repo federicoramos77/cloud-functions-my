@@ -21,9 +21,10 @@ export function buildProactiveSystemPrompt(
   persona: PersonaContext,
   archetype: ProactiveArchetype,
   livedEvent: LivedEventSeed | null,
-  memories: string[] = []
+  memories: string[] = [],
+  personaSelfFacts: string[] = []
 ): string {
-  const base = buildSystemPrompt(persona, memories);
+  const base = buildSystemPrompt(persona, memories, personaSelfFacts);
 
   const framing = [
     "Right now you are reaching out to the user FIRST, unprompted.",

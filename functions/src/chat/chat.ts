@@ -8,10 +8,13 @@ import {buildSystemPrompt} from "./buildSystemPrompt.js";
 import {
   ChatBubble,
   ChatHistoryItem,
-  ChatMemoryCandidate,
   ChatRequest,
   ChatResponse,
+  ChatSelfFactCandidate,
+  ChatUserFactCandidate,
   PersonaContext,
+  SelfFactKind,
+  SELF_FACT_KINDS,
 } from "./types.js";
 import {
   Gender,
@@ -30,6 +33,9 @@ const OPENAI_MODEL = "gpt-5.4";
 // Cap the rolling history we feed the model — older context gets truncated
 // from the front. The client may send more, but we only forward the tail.
 const MAX_HISTORY = 40;
+// Cap on inbound persona self-facts. Client also caps locally; server cap
+// is a defensive belt-and-suspenders.
+const MAX_PERSONA_SELF_FACTS = 100;
 
 let openAIClient: OpenAI | undefined;
 function getOpenAI(): OpenAI {
@@ -122,11 +128,19 @@ function validate(raw: unknown): ChatRequest {
     .map((m) => m.trim())
     .filter((m) => m.length > 0);
 
+  const selfFactsRaw = Array.isArray(data.personaSelfFacts) ? data.personaSelfFacts : [];
+  const personaSelfFacts: string[] = selfFactsRaw
+    .filter((m): m is string => typeof m === "string")
+    .map((m) => m.trim())
+    .filter((m) => m.length > 0)
+    .slice(0, MAX_PERSONA_SELF_FACTS);
+
   return {
     userMessageId,
     persona,
     history: history.slice(-MAX_HISTORY),
     memories,
+    personaSelfFacts,
   };
 }
 
@@ -134,7 +148,8 @@ function emptyError(code: string, message: string): ChatResponse {
   return {
     ok: false,
     bubbles: [],
-    memoryCandidates: [],
+    userFactCandidates: [],
+    selfFactCandidates: [],
     responseId: "",
     errorCode: code,
     errorMessage: message,
@@ -155,7 +170,11 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
     }
 
     const input = validate(request.data);
-    const systemPrompt = buildSystemPrompt(input.persona, input.memories);
+    const systemPrompt = buildSystemPrompt(
+      input.persona,
+      input.memories,
+      input.personaSelfFacts
+    );
 
     logger.info("chat: starting", {
       uid,
@@ -163,11 +182,12 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
       historyLen: input.history.length,
       personaName: input.persona.displayName,
       memoriesLen: input.memories?.length ?? 0,
+      personaSelfFactsLen: input.personaSelfFacts?.length ?? 0,
     });
 
     // Multimodal-friendly shape. A history entry that carries image bytes
     // (only the latest user turn ever does) goes up as a `content` array so
-    // gpt-5.4-mini can actually look at the photo. Everything else stays as
+    // gpt-5.4 can actually look at the photo. Everything else stays as
     // a plain string for minimal payload. We type as the SDK's
     // `EasyInputMessage` because it allows both `string` and array content
     // and accepts the `assistant` role we use for replayed history items.
@@ -192,7 +212,13 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
       }),
     ];
 
-    let fullText = "";
+    // Append a hidden instruction telling the model exactly what shape the
+    // structured output must take. Bubbles + photo intent + both fact
+    // arrays in one call replaces the old pattern of a second extractor
+    // round-trip.
+    messages.push({role: "system", content: STRUCTURED_OUTPUT_DIRECTIVE});
+
+    let parsed: StructuredChatOutput | null = null;
     let openAIResponseId = "";
 
     try {
@@ -202,20 +228,34 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
         stream: false,
         user: uid,
         reasoning: {effort: "low"},
+        text: {
+          format: {
+            type: "json_schema",
+            name: "chat_turn",
+            schema: CHAT_TURN_SCHEMA,
+            strict: true,
+          },
+        },
       });
-      fullText = result.output_text ?? "";
       openAIResponseId = result.id;
+      const raw = result.output_text ?? "";
+      parsed = parseStructuredOutput(raw, uid);
     } catch (err) {
       logger.error("chat: OpenAI call failed", err);
       return emptyError("model_error", "Couldn't generate a reply. Try again.");
     }
 
-    const {cleaned: textForBubbles, scene: photoScene} =
-      extractPhotoIntent(fullText);
-    const bubbles: ChatBubble[] = splitIntoBubbles(textForBubbles).map((text) => ({
-      id: randomUUID(),
-      text,
-    }));
+    if (!parsed) {
+      return emptyError("model_error", "Couldn't parse the reply. Try again.");
+    }
+
+    const bubbles: ChatBubble[] = parsed.bubbles
+      .map((text) => sanitizeForChat(text))
+      .filter((text) => text.length > 0)
+      .map((text) => ({id: randomUUID(), text}));
+
+    const photoScene = sanitizePhotoScene(parsed.photoScene);
+
     if (bubbles.length === 0 && !photoScene) {
       return emptyError("empty_reply", "Got an empty reply from the model.");
     }
@@ -223,25 +263,14 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
     const response: ChatResponse = {
       ok: true,
       bubbles,
-      memoryCandidates: [],
+      userFactCandidates: parsed.userFactCandidates,
+      selfFactCandidates: parsed.selfFactCandidates,
       responseId: openAIResponseId || `local-${randomUUID().slice(0, 8)}`,
     };
 
     if (photoScene) {
       response.photoIntent = {id: randomUUID(), scene: photoScene};
     }
-
-    // Memory extraction runs synchronously but never throws — failure just
-    // returns an empty list. Bundling it in the same response saves a round
-    // trip; the client handles the empty case.
-    const lastUserMessage = input.history[input.history.length - 1].text;
-    response.memoryCandidates = await extractMemoryCandidates({
-      userMessage: lastUserMessage,
-      assistantReply: bubbles.map((b) => b.text).join("\n"),
-      existingMemories: input.memories ?? [],
-      personaName: input.persona.displayName,
-      uid,
-    });
 
     // Signal the proactive scheduler that the user is engaged right now —
     // resets `unansweredFiresInRow` so the persona doesn't keep escalating
@@ -265,150 +294,195 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
       uid,
       openAIResponseId,
       bubbleCount: bubbles.length,
-      memoryCandidateCount: response.memoryCandidates.length,
+      userFactCandidateCount: response.userFactCandidates.length,
+      selfFactCandidateCount: response.selfFactCandidates.length,
       hasPhotoIntent: !!response.photoIntent,
     });
     return response;
   }
 );
 
-/**
- * Lightweight second OpenAI call to extract 0–3 standalone facts about the
- * user from the just-completed turn. Importance is a 0.0–1.0 score the
- * client uses for its cap-50 eviction policy. Returns an empty array on any
- * error — extraction is best-effort and must never break a chat turn.
- *
- * `existingMemories` is passed so the model can avoid suggesting facts the
- * client already has (the client also dedups, but suppressing here saves a
- * pointless round-trip and prevents a wasted "memory saved" flicker).
- */
-async function extractMemoryCandidates(params: {
-  userMessage: string;
-  assistantReply: string;
-  existingMemories: string[];
-  personaName: string;
-  uid: string;
-}): Promise<ChatMemoryCandidate[]> {
-  const {userMessage, assistantReply, existingMemories, personaName, uid} = params;
-
-  const existingBlock = existingMemories.length === 0 ?
-    "(none yet)" :
-    existingMemories.map((m) => `- ${m}`).join("\n");
-
-  const extractorPrompt = [
-    `You extract long-term memory facts about the USER from a single chat turn. The user is texting with ${personaName}, a person they know.`,
-    "Output ONLY a JSON object with a `memories` array.",
-    "",
-    "Each entry: {\"text\": string, \"importance\": number}",
-    `  - text: short declarative sentence about the user, written from ${personaName}'s point of view. e.g. "Has a dog named Maple, age 5".`,
-    "  - importance: 0.0 to 1.0",
-    "",
-    "Importance rubric:",
-    "  0.9 to 1.0 — core identity (name, family, where they live, big life context)",
-    "  0.6 to 0.8 — durable preference, ongoing project, relationship, job",
-    "  0.3 to 0.5 — passing interest or recent activity",
-    "  0.0 to 0.2 — trivial; probably won't matter next week",
-    "",
-    "Rules:",
-    "- Output 0 to 3 entries. Empty array if nothing is worth remembering.",
-    `- Facts MUST be about the user, never about ${personaName}.`,
-    `- When you must refer to the chat partner in the fact, use the name "${personaName}".`,
-    "- NEVER use \"the assistant\", \"assistant\", \"AI\", \"the bot\", \"the model\", or any generic role label.",
-    `  ${personaName} is a real person to this user.`,
-    "- Do NOT invent facts. Only extract what the user explicitly stated.",
-    "- Do NOT repeat facts that already appear in the existing memories list.",
-    "- Prefer concise, self-contained sentences a stranger could understand.",
-    "- Never include sensitive info the user didn't share willingly.",
-    "",
-    "Existing memories (do not repeat):",
-    existingBlock,
-    "",
-    "User said:",
-    userMessage,
-    "",
-    `${personaName} replied:`,
-    assistantReply,
-  ].join("\n");
-
-  try {
-    const result = await getOpenAI().responses.create({
-      model: OPENAI_MODEL,
-      input: [
-        {role: "system", content: "You are a precise JSON-only memory extractor."},
-        {role: "user", content: extractorPrompt},
-      ],
-      stream: false,
-      user: uid,
-      reasoning: {effort: "low"},
-      text: {
-        format: {
-          type: "json_schema",
-          name: "memory_extraction",
-          schema: {
-            type: "object",
-            additionalProperties: false,
-            required: ["memories"],
-            properties: {
-              memories: {
-                type: "array",
-                maxItems: 3,
-                items: {
-                  type: "object",
-                  additionalProperties: false,
-                  required: ["text", "importance"],
-                  properties: {
-                    text: {type: "string", minLength: 1, maxLength: 200},
-                    importance: {type: "number", minimum: 0, maximum: 1},
-                  },
-                },
-              },
-            },
-          },
-          strict: true,
-        },
-      },
-    });
-
-    const raw = result.output_text;
-    if (!raw) return [];
-
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(raw);
-    } catch {
-      logger.warn("memory extraction: bad JSON", {uid, raw: raw.slice(0, 200)});
-      return [];
-    }
-
-    if (parsed === null || typeof parsed !== "object") return [];
-    const obj = parsed as {memories?: unknown};
-    if (!Array.isArray(obj.memories)) return [];
-
-    const out: ChatMemoryCandidate[] = [];
-    for (const item of obj.memories) {
-      if (item === null || typeof item !== "object") continue;
-      const m = item as Record<string, unknown>;
-      const text = typeof m.text === "string" ? m.text.trim() : "";
-      const importance = typeof m.importance === "number" ? m.importance : NaN;
-      if (text.length === 0 || !Number.isFinite(importance)) continue;
-      const clamped = Math.max(0, Math.min(1, importance));
-      out.push({text, importance: clamped});
-      if (out.length >= 3) break;
-    }
-    return out;
-  } catch (err) {
-    logger.warn("memory extraction failed", {uid, err: String(err)});
-    return [];
-  }
+interface StructuredChatOutput {
+  bubbles: string[];
+  photoScene: string | null;
+  userFactCandidates: ChatUserFactCandidate[];
+  selfFactCandidates: ChatSelfFactCandidate[];
 }
 
-// Defensive parse: if any required field is missing or wrong-typed we drop
-// the whole backstory so a half-populated object can't leak into the prompt.
-// Anything malformed at this layer is upstream's bug, not the model's.
+function parseStructuredOutput(raw: string, uid: string): StructuredChatOutput | null {
+  if (!raw) return null;
+  let obj: unknown;
+  try {
+    obj = JSON.parse(raw);
+  } catch (err) {
+    logger.warn("chat: bad structured JSON", {uid, raw: raw.slice(0, 300), err: String(err)});
+    return null;
+  }
+  if (obj === null || typeof obj !== "object") return null;
+  const o = obj as Record<string, unknown>;
+
+  const bubblesRaw = Array.isArray(o.bubbles) ? o.bubbles : [];
+  const bubbles: string[] = [];
+  for (const b of bubblesRaw) {
+    if (b === null || typeof b !== "object") continue;
+    const text = (b as Record<string, unknown>).text;
+    if (typeof text === "string") {
+      const trimmed = text.trim();
+      if (trimmed.length > 0) bubbles.push(trimmed);
+    }
+  }
+
+  let photoScene: string | null = null;
+  const piRaw = o.photoIntent;
+  if (piRaw && typeof piRaw === "object") {
+    const scene = (piRaw as Record<string, unknown>).scene;
+    if (typeof scene === "string" && scene.trim().length > 0) {
+      photoScene = scene.trim();
+    }
+  }
+
+  const userFactCandidates: ChatUserFactCandidate[] = [];
+  const ufcRaw = Array.isArray(o.userFactCandidates) ? o.userFactCandidates : [];
+  for (const item of ufcRaw) {
+    if (item === null || typeof item !== "object") continue;
+    const m = item as Record<string, unknown>;
+    const text = typeof m.text === "string" ? m.text.trim() : "";
+    const importance = typeof m.importance === "number" ? m.importance : NaN;
+    if (text.length === 0 || !Number.isFinite(importance)) continue;
+    userFactCandidates.push({text, importance: clamp01(importance)});
+    if (userFactCandidates.length >= 3) break;
+  }
+
+  const selfFactCandidates: ChatSelfFactCandidate[] = [];
+  const sfcRaw = Array.isArray(o.selfFactCandidates) ? o.selfFactCandidates : [];
+  for (const item of sfcRaw) {
+    if (item === null || typeof item !== "object") continue;
+    const m = item as Record<string, unknown>;
+    const text = typeof m.text === "string" ? m.text.trim() : "";
+    const importance = typeof m.importance === "number" ? m.importance : NaN;
+    const kindRaw = typeof m.kind === "string" ? m.kind : "";
+    if (text.length === 0 || !Number.isFinite(importance)) continue;
+    if (!SELF_FACT_KINDS.has(kindRaw as SelfFactKind)) continue;
+    selfFactCandidates.push({
+      text,
+      kind: kindRaw as SelfFactKind,
+      importance: clamp01(importance),
+    });
+    if (selfFactCandidates.length >= 3) break;
+  }
+
+  return {bubbles, photoScene, userFactCandidates, selfFactCandidates};
+}
+
+function clamp01(n: number): number {
+  return Math.max(0, Math.min(1, n));
+}
+
+function sanitizePhotoScene(scene: string | null): string | null {
+  if (!scene) return null;
+  // Defensive: if the model fills both `photoIntent.scene` and inlines a
+  // `[photo: ...]` marker in a bubble, we still want to honor the intent.
+  // Run the same extractor logic on the scene field in case the model
+  // wrapped it with the marker syntax.
+  const extracted = extractPhotoIntent(scene);
+  return extracted.scene ?? scene.trim();
+}
+
+const STRUCTURED_OUTPUT_DIRECTIVE = [
+  "STRUCTURED OUTPUT (read carefully):",
+  "Your reply MUST be a JSON object with these top-level keys:",
+  "  bubbles: array of {text} objects, 1 to 4 entries. Each text is one chat bubble.",
+  "    The text inside is what the user sees. Write naturally, like real texting.",
+  "    Don't include the word \"bubble\" in the text. Don't number the bubbles.",
+  "  photoIntent: object {scene} or null. Set when you'd send a photo with this reply.",
+  "    The scene field is a short description (\"at my kitchen counter making coffee, soft morning light\");",
+  "    do NOT describe your face/body/age/outfit (those are locked in automatically).",
+  "    Set photoIntent to null when no photo.",
+  "  userFactCandidates: array of {text, importance} objects, 0 to 3 entries.",
+  "    Decide whether the USER said anything worth remembering long-term: durable preferences,",
+  "    names of people in their life, ongoing situations. Importance 0.0 to 1.0.",
+  "    0.9-1.0 core identity, 0.6-0.8 durable preference, 0.3-0.5 passing interest, 0.0-0.2 trivial.",
+  "    Empty array if nothing worth keeping. Facts are about the USER, not about you.",
+  "  selfFactCandidates: array of {text, kind, importance} objects, 0 to 3 entries.",
+  "    Decide whether YOU just said anything new about yourself that is NOT already in your backstory",
+  "    or in the \"Things you've already told this person\" block above. New self-facts go here so",
+  "    you stay consistent in future conversations.",
+  "    kind is one of: \"identity\" (name slots like mom's name, school name),",
+  "    \"anecdote\" (a past event or story), \"preference\" (an opinion or taste),",
+  "    \"ongoing\" (a current life thread like training for a marathon).",
+  "    Do NOT include facts that contradict your backstory or earlier self-facts. Empty array if nothing new.",
+  "    Self-facts are about YOU only.",
+].join("\n");
+
+const CHAT_TURN_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["bubbles", "photoIntent", "userFactCandidates", "selfFactCandidates"],
+  properties: {
+    bubbles: {
+      type: "array",
+      minItems: 1,
+      maxItems: 4,
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["text"],
+        properties: {
+          text: {type: "string", minLength: 1, maxLength: 1200},
+        },
+      },
+    },
+    photoIntent: {
+      anyOf: [
+        {
+          type: "object",
+          additionalProperties: false,
+          required: ["scene"],
+          properties: {
+            scene: {type: "string", minLength: 4, maxLength: 240},
+          },
+        },
+        {type: "null"},
+      ],
+    },
+    userFactCandidates: {
+      type: "array",
+      maxItems: 3,
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["text", "importance"],
+        properties: {
+          text: {type: "string", minLength: 1, maxLength: 200},
+          importance: {type: "number", minimum: 0, maximum: 1},
+        },
+      },
+    },
+    selfFactCandidates: {
+      type: "array",
+      maxItems: 3,
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["text", "kind", "importance"],
+        properties: {
+          text: {type: "string", minLength: 1, maxLength: 800},
+          kind: {type: "string", enum: ["identity", "anecdote", "preference", "ongoing"]},
+          importance: {type: "number", minimum: 0, maximum: 1},
+        },
+      },
+    },
+  },
+} as const;
+
+// Defensive parse: if any required field is missing or wrong-typed we try to
+// upgrade the legacy free-text family shape inline. This handles personas
+// created before the structured-family migration so users don't lose their
+// persona on deploy.
 function parseBackstory(raw: unknown): PersonaBackstory | undefined {
   if (raw === null || typeof raw !== "object") return undefined;
   const o = raw as Record<string, unknown>;
-  const stringFields = ["birthday", "birthplace", "currentCity", "family", "education", "career"] as const;
+  const stringFields = ["birthday", "birthplace", "currentCity", "education", "career"] as const;
   for (const f of stringFields) {
     if (typeof o[f] !== "string" || (o[f] as string).trim().length === 0) return undefined;
   }
@@ -420,26 +494,99 @@ function parseBackstory(raw: unknown): PersonaBackstory | undefined {
     .filter((s): s is string => typeof s === "string" && s.trim().length > 0)
     .map((s) => s.trim());
   if (formativeMoments.length === 0 || quirks.length === 0) return undefined;
+
+  const family = upgradeFamilyShape(o.family);
+  if (!family) return undefined;
+
+  const closeFriends = upgradeCloseFriendsShape(o.closeFriends);
+  const currentRelationshipStatus = typeof o.currentRelationshipStatus === "string" ?
+    o.currentRelationshipStatus.trim() :
+    "";
+
   return {
     birthday: (o.birthday as string).trim(),
     birthplace: (o.birthplace as string).trim(),
     currentCity: (o.currentCity as string).trim(),
-    family: (o.family as string).trim(),
+    family,
     education: (o.education as string).trim(),
     career: (o.career as string).trim(),
+    closeFriends,
+    currentRelationshipStatus,
     formativeMoments,
     quirks,
   };
 }
 
-// Splits the model's reply into one or more bubbles. The system prompt asks
-// the model to use blank lines between messages when it wants to send
-// multiple bubbles. Any single-newline content stays in the same bubble.
-function splitIntoBubbles(text: string): string[] {
-  return text
-    .split(/\n\s*\n+/)
-    .map(sanitizeForChat)
-    .filter((s) => s.length > 0);
+// Accepts either the new structured family shape or the legacy `family: string`
+// shape. For legacy strings, we synthesize a placeholder structure that the
+// chat prompt still renders, with the original string preserved as `extended`.
+// This is a best-effort upgrade — the persona can rewrite their family
+// details next time they re-onboard or hit the regenerate flow. Returns null
+// only when both shapes are unparseable.
+function upgradeFamilyShape(raw: unknown): PersonaBackstory["family"] | null {
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (trimmed.length === 0) return null;
+    return {
+      mother: {
+        name: "Mom",
+        alive: true,
+        occupation: "(unspecified)",
+        relationship: trimmed,
+      },
+      father: {
+        name: "Dad",
+        alive: true,
+        occupation: "(unspecified)",
+        relationship: trimmed,
+      },
+      siblings: [],
+      extended: trimmed,
+    };
+  }
+  if (raw === null || typeof raw !== "object") return null;
+  const f = raw as Record<string, unknown>;
+  const mother = parseParent(f.mother);
+  const father = parseParent(f.father);
+  if (!mother || !father) return null;
+  const extended = typeof f.extended === "string" ? f.extended.trim() : "";
+  const siblingsRaw = Array.isArray(f.siblings) ? f.siblings : [];
+  const siblings: PersonaBackstory["family"]["siblings"] = [];
+  for (const s of siblingsRaw) {
+    if (s === null || typeof s !== "object") continue;
+    const so = s as Record<string, unknown>;
+    const name = typeof so.name === "string" ? so.name.trim() : "";
+    const age = typeof so.age === "number" && Number.isInteger(so.age) ? so.age : NaN;
+    const relationship = typeof so.relationship === "string" ? so.relationship.trim() : "";
+    if (!name || !Number.isFinite(age) || !relationship) continue;
+    siblings.push({name, age, relationship});
+  }
+  return {mother, father, siblings, extended};
+}
+
+function parseParent(raw: unknown): PersonaBackstory["family"]["mother"] | null {
+  if (raw === null || typeof raw !== "object") return null;
+  const p = raw as Record<string, unknown>;
+  const name = typeof p.name === "string" ? p.name.trim() : "";
+  const alive = typeof p.alive === "boolean" ? p.alive : true;
+  const occupation = typeof p.occupation === "string" ? p.occupation.trim() : "";
+  const relationship = typeof p.relationship === "string" ? p.relationship.trim() : "";
+  if (!name || !occupation || !relationship) return null;
+  return {name, alive, occupation, relationship};
+}
+
+function upgradeCloseFriendsShape(raw: unknown): PersonaBackstory["closeFriends"] {
+  if (!Array.isArray(raw)) return [];
+  const out: PersonaBackstory["closeFriends"] = [];
+  for (const item of raw) {
+    if (item === null || typeof item !== "object") continue;
+    const f = item as Record<string, unknown>;
+    const name = typeof f.name === "string" ? f.name.trim() : "";
+    const howMet = typeof f.howMet === "string" ? f.howMet.trim() : "";
+    if (!name || !howMet) continue;
+    out.push({name, howMet});
+  }
+  return out;
 }
 
 // Strips the typographic marks that betray AI authorship in casual texting,
@@ -501,4 +648,3 @@ function sanitizeForChat(text: string): string {
     .replace(/[\u{201C}\u{201D}]/gu, "\"")
     .trim();
 }
-

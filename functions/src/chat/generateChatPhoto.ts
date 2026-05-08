@@ -2,6 +2,8 @@ import {onCall, HttpsError} from "firebase-functions/v2/https";
 import {defineSecret} from "firebase-functions/params";
 import * as logger from "firebase-functions/logger";
 import {getFirestore} from "firebase-admin/firestore";
+import OpenAI from "openai";
+import Replicate from "replicate";
 import {GenerateChatPhotoResponse, PersonaContext} from "./types.js";
 import {
   Gender,
@@ -11,11 +13,53 @@ import {
 import {
   makeReplicateClient,
   runReplicateImage,
+  SensitiveContentError,
 } from "../persona/personaImageGen.js";
 import {downloadPersonaReferenceAsDataURI} from "../persona/personaReference.js";
+import {sanitizeChatScene} from "../persona/personaPromptSanitizer.js";
 import {buildChatPhotoPrompt} from "./photoPrompt.js";
 
 const REPLICATE_API_TOKEN = defineSecret("REPLICATE_API_TOKEN");
+const OPENAI_API_KEY = defineSecret("OPENAI_API_KEY");
+
+// Try the chat photo with the persona-supplied scene as-is. If gpt-image-2
+// flags it, ask gpt-5.4-mini to rewrite the scene into a moderation-safe
+// equivalent and try once more. Transient retries already happen inside
+// runReplicateImage.
+async function generateChatPhotoWithSanitizeRetry(args: {
+  replicate: Replicate;
+  openai: OpenAI;
+  persona: PersonaContext;
+  scene: string;
+  referenceURI: string;
+  uid: string;
+}): Promise<Buffer> {
+  const {replicate, openai, persona, scene, referenceURI, uid} = args;
+  const baseOpts = {
+    aspectRatio: "2:3" as const,
+    quality: "low" as const,
+    inputImages: [referenceURI],
+    uid,
+  };
+  try {
+    return await runReplicateImage(replicate, {
+      ...baseOpts,
+      prompt: buildChatPhotoPrompt(persona, scene),
+    });
+  } catch (err) {
+    if (!(err instanceof SensitiveContentError)) throw err;
+    logger.warn("generateChatPhoto: scene flagged, sanitizing", {uid});
+    const sanitizedScene = await sanitizeChatScene({
+      original: scene,
+      openai,
+      uid,
+    });
+    return await runReplicateImage(replicate, {
+      ...baseOpts,
+      prompt: buildChatPhotoPrompt(persona, sanitizedScene),
+    });
+  }
+}
 
 /**
  * Second leg of a chat turn that includes a photo. The `chat` callable
@@ -33,7 +77,7 @@ const REPLICATE_API_TOKEN = defineSecret("REPLICATE_API_TOKEN");
 export const generateChatPhoto = onCall<unknown, Promise<GenerateChatPhotoResponse>>(
   {
     region: "us-central1",
-    secrets: [REPLICATE_API_TOKEN],
+    secrets: [REPLICATE_API_TOKEN, OPENAI_API_KEY],
     timeoutSeconds: 300,
     memory: "512MiB",
   },
@@ -78,11 +122,13 @@ export const generateChatPhoto = onCall<unknown, Promise<GenerateChatPhotoRespon
         personaDoc.referenceStoragePath
       );
       const replicate = makeReplicateClient(REPLICATE_API_TOKEN.value());
-      const bytes = await runReplicateImage(replicate, {
-        prompt: buildChatPhotoPrompt(persona, scene),
-        aspectRatio: "2:3",
-        quality: "low",
-        inputImages: [referenceURI],
+      const openai = new OpenAI({apiKey: OPENAI_API_KEY.value()});
+      const bytes = await generateChatPhotoWithSanitizeRetry({
+        replicate,
+        openai,
+        persona,
+        scene,
+        referenceURI,
         uid,
       });
       logger.info("generateChatPhoto: complete", {uid, sceneLen: scene.length});

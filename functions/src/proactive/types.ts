@@ -83,6 +83,11 @@ export interface ProactivePingDoc {
 export interface ProactiveContextBundle {
   history: Array<{role: "user" | "assistant"; text: string}>;
   memories: string[];
+  // Persona's own self-facts invented in earlier conversations. Same wire
+  // shape as `memories`; folded into the proactive system prompt so a
+  // spontaneous ping doesn't contradict facts the persona committed to in
+  // chat (e.g., "my mom Carla just called").
+  personaSelfFacts?: string[];
   persona: PersonaContext;
   // Confirmed by the device at call time so the function isn't relying on
   // a possibly-stale userTimeZone in the persona doc.

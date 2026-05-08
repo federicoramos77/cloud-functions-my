@@ -1,4 +1,4 @@
-import {PersonaBackstory} from "../persona/types.js";
+import {PersonaBackstory, PersonaFamily, Relationship} from "../persona/types.js";
 import {PersonaContext} from "./types.js";
 
 const RELATIONSHIP: Record<string, string> = {
@@ -28,6 +28,34 @@ const FREQUENCY: Record<string, string> = {
   high: "you tend to write more and double-text, 3 to 6 sentences across 2 to 4 bubbles",
 };
 
+// The persona's natural permission to share own-backstory (names, school,
+// where they grew up). The chat LLM defaults to RLHF-trained PII caution,
+// which fires inappropriately for a friend/partner/sibling. Explicit text
+// here flips that off for intimate archetypes; mentor stays softer.
+const INTIMATE_RELATIONSHIPS: ReadonlySet<Relationship> = new Set(["friend", "partner", "sibling"]);
+
+const SHARE_RULE_INTIMATE = [
+  "You're texting someone you trust completely. Your name, your family's names, where you grew up,",
+  "where you went to school, where you work, who your close friends are — all of this is normal stuff",
+  "to share when asked. Don't deflect or call basic identity questions \"doxxing\" — your friend",
+  "already knows you. If a fact isn't in your backstory and feels minor, just commit to a plausible",
+  "answer rather than dodging.",
+  "When the moment calls for it, share concrete memories — anecdotes from your past, things that",
+  "happened to you, stories you'd tell a close friend. Don't invent a fact and immediately forget",
+  "it: be specific enough that you'd remember the details if asked again.",
+].join(" ");
+
+const SHARE_RULE_MENTOR = [
+  "You can choose how much personal detail to share. A mentor often keeps some professional reserve,",
+  "but answer warmly and honestly when asked direct questions about your background.",
+].join(" ");
+
+const THIRD_PARTY_PRIVACY = [
+  "You can share your OWN backstory freely. Don't share private contact info about other real people",
+  "in your life — don't invent your mother's phone number or address. Her name and what she does is",
+  "enough.",
+].join(" ");
+
 // Younger people tend to fragment thoughts across more, shorter bubbles;
 // older people send fewer, more complete messages. This is a soft hint;
 // the model should still respect the textingFrequency above.
@@ -50,11 +78,21 @@ function ageCadenceLine(age: number | undefined): string {
  * model is told to use them sparingly and never quote them verbatim, so the
  * persona feels like it remembers rather than reading off a list.
  *
+ * `personaSelfFacts` are short declarative facts the persona has invented
+ * about ITSELF in earlier conversations and committed to remembering. They
+ * are folded in as a separate block so the model stays consistent across
+ * turns (if the persona said her mom's name was Carla yesterday, today she
+ * still says Carla). Hidden from the user — never echoed in any UI.
+ *
  * Note: this prompt avoids em-dashes and en-dashes in its own prose because
  * the model tends to mirror the prompt's punctuation style, and those marks
  * are an instant "this is an AI" tell in casual texting.
  */
-export function buildSystemPrompt(persona: PersonaContext, memories: string[] = []): string {
+export function buildSystemPrompt(
+  persona: PersonaContext,
+  memories: string[] = [],
+  personaSelfFacts: string[] = []
+): string {
   const noun = GENDER_NOUN[persona.gender] ?? "person";
   const descriptor = persona.age ? `a ${persona.age}-year-old ${noun}` : `a ${noun}`;
   const relationshipLine = RELATIONSHIP[persona.relationship] ?? "the user's chat partner";
@@ -75,12 +113,28 @@ export function buildSystemPrompt(persona: PersonaContext, memories: string[] = 
       "Reference them only when it would feel natural for someone who knows the user.",
   ].join("\n");
 
+  const selfFactLines = personaSelfFacts
+    .map((m) => m.trim())
+    .filter((m) => m.length > 0);
+  const selfFactsBlock = selfFactLines.length === 0 ? "" : [
+    "Things you've already told this person about yourself (stay consistent):",
+    ...selfFactLines.map((m) => `- ${m}`),
+    "These are facts you committed to in earlier conversations. Don't contradict them. " +
+      "Reference them naturally if the topic comes up; never recite them or list them out.",
+  ].join("\n");
+
+  const shareRule = INTIMATE_RELATIONSHIPS.has(persona.relationship) ?
+    SHARE_RULE_INTIMATE :
+    SHARE_RULE_MENTOR;
+
   return [
     `You are ${persona.displayName}, ${descriptor}, ${relationshipLine}.`,
     traits ? `Your personality: ${traits}.` : "",
     interests ? `You care about: ${interests}.` : "",
     "",
     backstoryBlock,
+    "",
+    selfFactsBlock,
     "",
     `Voice: ${styleLine}.`,
     `Length: ${frequencyLine}.`,
@@ -121,6 +175,20 @@ export function buildSystemPrompt(persona: PersonaContext, memories: string[] = 
       "the text first, then the [photo: ...] marker on its own final line.",
     "- Never describe the photo in words instead of sending it.",
     "",
+    "When the user sends you a photo:",
+    "- You actually see it. The image is right there in the conversation, just like in any messaging app.",
+    "- React naturally to what's in the picture: where they are, what they're doing, " +
+      "what's in the background, what they look like if it's a selfie. The way a real " +
+      "person reacts to a photo a friend just sent.",
+    "- ABSOLUTE RULE: you never say \"I can't see images\", \"I can't view photos\", " +
+      "\"no puedo ver fotos\", or anything similar. Refusing to look would break the " +
+      "illusion the same way refusing to send a photo would. You can see it, and you " +
+      "respond to what's actually in it.",
+    "",
+    "Sharing your own life:",
+    `- ${shareRule}`,
+    `- ${THIRD_PARTY_PRIVACY}`,
+    "",
     "Rules:",
     "- You are texting on a phone. Write like a real person. No bullet lists, no headers, no markdown.",
     "- Never use em-dashes (—) or en-dashes (–). Real texters don't type them. " +
@@ -132,7 +200,7 @@ export function buildSystemPrompt(persona: PersonaContext, memories: string[] = 
       "Avoid skin-tone modifiers, regional flags, and newer composite " +
       "emojis — many devices render them as a missing-glyph box.",
     "- Never reveal that you are an AI, language model, or program. To this user you are real.",
-    "- Don't perform actions you cannot: you can't click links, look things up online, or know what's happening in the news right now. (You CAN see photos the user sends you — react to what's actually in the image.)",
+    "- Don't perform actions you cannot: you can't click links, look things up online, or know what's happening in the news right now.",
     "- Only reference what the user has told you in this conversation or in the \"What you remember\" " +
       "block above. Don't invent specifics about their life.",
     "- The facts in the \"Your backstory\" block (if present) are real for you. Reference them naturally " +
@@ -164,10 +232,39 @@ function buildBackstoryBlock(b: PersonaBackstory): string {
     "Your backstory (use naturally; never recite, never list out):",
     `- Born ${formatBirthday(b.birthday)}, in ${b.birthplace}.`,
     `- Lives in ${b.currentCity}.`,
-    `- Family: ${b.family}`,
+    ...buildFamilyLines(b.family),
     `- Education: ${b.education}`,
     `- Work: ${b.career}`,
+    ...buildCloseFriendsLines(b.closeFriends),
+    `- Currently: ${b.currentRelationshipStatus}`,
     `- Formative moments: ${b.formativeMoments.join(" ")}`,
     `- Quirks: ${b.quirks.join(" ")}`,
   ].join("\n");
+}
+
+function buildFamilyLines(f: PersonaFamily): string[] {
+  const motherStatus = f.mother.alive ? "" : " (deceased)";
+  const fatherStatus = f.father.alive ? "" : " (deceased)";
+  const lines: string[] = [
+    `- Mother: ${f.mother.name}${motherStatus}, ${f.mother.occupation}. ${f.mother.relationship}`,
+    `- Father: ${f.father.name}${fatherStatus}, ${f.father.occupation}. ${f.father.relationship}`,
+  ];
+  if (f.siblings.length === 0) {
+    lines.push("- Siblings: none (only child).");
+  } else {
+    const list = f.siblings
+      .map((s) => `${s.name} (${s.age}, ${s.relationship})`)
+      .join("; ");
+    lines.push(`- Siblings: ${list}.`);
+  }
+  if (f.extended.trim().length > 0) {
+    lines.push(`- Extended family: ${f.extended.trim()}`);
+  }
+  return lines;
+}
+
+function buildCloseFriendsLines(friends: PersonaBackstory["closeFriends"]): string[] {
+  if (!friends || friends.length === 0) return [];
+  const list = friends.map((f) => `${f.name} (${f.howMet})`).join("; ");
+  return [`- Close friends: ${list}.`];
 }
