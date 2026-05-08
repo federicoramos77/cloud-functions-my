@@ -26,7 +26,7 @@ import {
 } from "../persona/types.js";
 import {extractPhotoIntent} from "./photoPrompt.js";
 const OPENAI_API_KEY = defineSecret("OPENAI_API_KEY");
-const OPENAI_MODEL = "gpt-5.4-mini";
+const OPENAI_MODEL = "gpt-5.4";
 // Cap the rolling history we feed the model — older context gets truncated
 // from the front. The client may send more, but we only forward the tail.
 const MAX_HISTORY = 40;
@@ -96,7 +96,20 @@ function validate(raw: unknown): ChatRequest {
     if (item === null || typeof item !== "object") continue;
     const h = item as Record<string, unknown>;
     if ((h.role !== "user" && h.role !== "assistant") || typeof h.text !== "string") continue;
-    history.push({role: h.role, text: h.text});
+    const entry: ChatHistoryItem = {role: h.role, text: h.text};
+    if (h.role === "user" &&
+        typeof h.imageBase64 === "string" &&
+        typeof h.imageMimeType === "string" &&
+        h.imageMimeType.startsWith("image/")) {
+      // ~10MB raw equivalent. The client downscales to 1024px JPEG q0.7
+      // (~150-300KB) so anything close to this cap is malformed input.
+      if (h.imageBase64.length > 16_000_000) {
+        throw new HttpsError("invalid-argument", "Image too large.");
+      }
+      entry.imageBase64 = h.imageBase64;
+      entry.imageMimeType = h.imageMimeType;
+    }
+    history.push(entry);
   }
 
   if (history.length === 0 || history[history.length - 1].role !== "user") {
@@ -152,10 +165,31 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
       memoriesLen: input.memories?.length ?? 0,
     });
 
-    type Msg = {role: "system" | "user" | "assistant"; content: string};
+    // Multimodal-friendly shape. A history entry that carries image bytes
+    // (only the latest user turn ever does) goes up as a `content` array so
+    // gpt-5.4-mini can actually look at the photo. Everything else stays as
+    // a plain string for minimal payload. We type as the SDK's
+    // `EasyInputMessage` because it allows both `string` and array content
+    // and accepts the `assistant` role we use for replayed history items.
+    type Msg = OpenAI.Responses.EasyInputMessage;
     const messages: Msg[] = [
       {role: "system", content: systemPrompt},
-      ...input.history.map((m): Msg => ({role: m.role, content: m.text})),
+      ...input.history.map((m): Msg => {
+        if (m.imageBase64 && m.imageMimeType) {
+          return {
+            role: m.role,
+            content: [
+              {type: "input_text", text: m.text || ""},
+              {
+                type: "input_image",
+                image_url: `data:${m.imageMimeType};base64,${m.imageBase64}`,
+                detail: "auto",
+              },
+            ],
+          };
+        }
+        return {role: m.role, content: m.text};
+      }),
     ];
 
     let fullText = "";
@@ -167,6 +201,7 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
         input: messages,
         stream: false,
         user: uid,
+        reasoning: {effort: "low"},
       });
       fullText = result.output_text ?? "";
       openAIResponseId = result.id;
@@ -240,7 +275,7 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
 /**
  * Lightweight second OpenAI call to extract 0–3 standalone facts about the
  * user from the just-completed turn. Importance is a 0.0–1.0 score the
- * client uses for its cap-3 eviction policy. Returns an empty array on any
+ * client uses for its cap-50 eviction policy. Returns an empty array on any
  * error — extraction is best-effort and must never break a chat turn.
  *
  * `existingMemories` is passed so the model can avoid suggesting facts the
@@ -304,6 +339,7 @@ async function extractMemoryCandidates(params: {
       ],
       stream: false,
       user: uid,
+      reasoning: {effort: "low"},
       text: {
         format: {
           type: "json_schema",

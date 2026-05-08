@@ -41,6 +41,11 @@ export interface PersonaContext {
 export interface ChatHistoryItem {
   role: "user" | "assistant";
   text: string;
+  // Only ever set on the latest user entry — older user photos are collapsed
+  // to a "[I sent a photo]" text placeholder before they're sent up. Bytes
+  // are forwarded to the model in-flight only and never persisted server-side.
+  imageBase64?: string;
+  imageMimeType?: string;
 }
 
 /**
