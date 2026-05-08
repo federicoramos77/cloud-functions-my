@@ -1,0 +1,14 @@
+import {setGlobalOptions} from "firebase-functions/v2";
+import {initializeApp} from "firebase-admin/app";
+
+initializeApp();
+setGlobalOptions({maxInstances: 10});
+
+export {onboardCreatePersona} from "./persona/onboardCreatePersona.js";
+export {regeneratePersonaImages} from "./persona/regeneratePersonaImages.js";
+export {chat} from "./chat/chat.js";
+export {generateChatPhoto} from "./chat/generateChatPhoto.js";
+export {registerFcmToken} from "./push/registerFcmToken.js";
+export {setUserTimeZone} from "./proactive/setUserTimeZone.js";
+export {proactiveMessage} from "./proactive/proactiveMessage.js";
+export {tickProactiveLifeClock} from "./proactive/tickProactiveLifeClock.js";

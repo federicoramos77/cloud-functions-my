@@ -1,0 +1,9 @@
+{
+  "eslint.workingDirectories": [
+    { "directory": "./functions", "changeProcessCWD": true }
+  ],
+  "eslint.validate": ["javascript", "typescript"],
+  "eslint.useFlatConfig": false,
+  "eslint.nodePath": "functions/node_modules",
+  "eslint.run": "onType"
+}

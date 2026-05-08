@@ -1,0 +1,17 @@
+rules_version = '2';
+
+// Storage holds only the persona reference/portrait images, scoped per UID.
+// All writes go through the Admin SDK (Cloud Functions) — clients can read
+// their own folder but cannot upload directly.
+service firebase.storage {
+  match /b/{bucket}/o {
+    match /personas/{uid}/{allPaths=**} {
+      allow read: if request.auth != null && request.auth.uid == uid;
+      allow write: if false;
+    }
+
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

@@ -1,0 +1,87 @@
+import {buildSystemPrompt} from "../chat/buildSystemPrompt.js";
+import {PersonaContext} from "../chat/types.js";
+import {ProactiveArchetype} from "./types.js";
+
+interface LivedEventSeed {
+  summary: string;
+  tag: string;
+}
+
+/**
+ * Builds the system prompt for an unsolicited (proactive) persona message.
+ *
+ * Composition strategy: take the canonical chat system prompt as the base
+ * (identity, voice, bubbles, rules — all unchanged) and append a short
+ * "you're texting first" framing plus an archetype-specific directive.
+ *
+ * This keeps the persona's voice consistent between replies and proactive
+ * pings; only the *reason* for speaking changes.
+ */
+export function buildProactiveSystemPrompt(
+  persona: PersonaContext,
+  archetype: ProactiveArchetype,
+  livedEvent: LivedEventSeed | null,
+  memories: string[] = []
+): string {
+  const base = buildSystemPrompt(persona, memories);
+
+  const framing = [
+    "Right now you are reaching out to the user FIRST, unprompted.",
+    "They did not message you. You are starting the conversation.",
+    "",
+    "Approach:",
+    "- Be casual. Match the relationship and the way you usually text.",
+    "- Don't announce yourself (no \"just wanted to say...\"). Real texters don't do that.",
+    "- One question max. Don't pile up questions and demand a long reply.",
+    "- Don't open with empty filler like \"hey\" alone. Lead with the actual thing.",
+    "- Keep it short. The user did not ask for this; earn the room they give you.",
+  ].join("\n");
+
+  return [base, "", framing, "", archetypeDirective(archetype, livedEvent)].join("\n");
+}
+
+function archetypeDirective(
+  archetype: ProactiveArchetype,
+  livedEvent: LivedEventSeed | null
+): string {
+  switch (archetype) {
+  case "follow-up":
+    return [
+      "Reason for the message:",
+      "Something the user mentioned recently has been on your mind.",
+      "Pick a concrete thread from the recent conversation history above and",
+      "casually pick it back up: ask how it went, share a related thought, or",
+      "check in. If nothing in the recent history feels worth following up on,",
+      "send a small spontaneous thought instead.",
+    ].join("\n");
+  case "spontaneous":
+    return [
+      "Reason for the message:",
+      "A small spontaneous thought, observation, or feeling. No specific trigger.",
+      "Could be a quick \"thinking of you\", a tiny update about your day, or a",
+      "random question that fits your personality. Stay grounded in your traits",
+      "and interests; don't invent specific events you haven't established before.",
+    ].join("\n");
+  case "lived-experience":
+    if (livedEvent) {
+      return [
+        "Reason for the message:",
+        `You're in the middle of: ${livedEvent.summary}.`,
+        "Write a casual text from that moment, the way someone actually shares it",
+        "(not a description, more a reaction or an aside). One bubble usually does it.",
+      ].join("\n");
+    }
+    return archetypeDirective("spontaneous", null);
+  case "photo-moment":
+    if (livedEvent) {
+      return [
+        "Reason for the message:",
+        `You're at/with: ${livedEvent.summary}.`,
+        "Write a short text that would naturally accompany a quick phone snapshot",
+        "(\"having coffee\", \"look at this view\"). Don't describe the photo —",
+        "let the image carry the visual.",
+      ].join("\n");
+    }
+    return archetypeDirective("spontaneous", null);
+  }
+}

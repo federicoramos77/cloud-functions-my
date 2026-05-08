@@ -1,0 +1,28 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // The user's own scoped tree. The persona doc is written server-side via
+    // the `onboardCreatePersona` callable; the credits doc on `users/{uid}` is
+    // managed by PersonalFirebase.AnonymousAuthManager.
+    match /users/{uid} {
+      allow read: if request.auth != null && request.auth.uid == uid;
+      allow create, update: if request.auth != null
+        && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['credits']);
+      allow delete: if false;
+
+      // Persona document — read-only from client. All writes happen via
+      // privileged Cloud Functions (Admin SDK bypasses these rules).
+      match /persona/{personaId} {
+        allow read: if request.auth != null && request.auth.uid == uid;
+        allow write: if false;
+      }
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

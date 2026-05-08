@@ -1,0 +1,230 @@
+import {onCall, HttpsError} from "firebase-functions/v2/https";
+import {defineSecret} from "firebase-functions/params";
+import * as logger from "firebase-functions/logger";
+import {getFirestore, FieldValue} from "firebase-admin/firestore";
+import {getStorage} from "firebase-admin/storage";
+import OpenAI from "openai";
+import {buildReferencePrompt} from "./referencePrompt.js";
+import {
+  buildHeadshotPrompt,
+  buildFullBodyPrompt,
+} from "./portraitPrompts.js";
+import {
+  makeReplicateClient,
+  runReplicateImage,
+  savePersonaImage,
+} from "./personaImageGen.js";
+import {bytesToDataURI} from "./personaReference.js";
+import {generateBackstory} from "./generateBackstory.js";
+import {mirrorToLifeClock} from "../proactive/lifeClockOps.js";
+import {
+  Gender,
+  GENDERS,
+  OnboardCreatePersonaResponse,
+  PersonaInput,
+  Relationship,
+  RELATIONSHIPS,
+  TextingFrequency,
+  TextingStyle,
+  TEXTING_FREQUENCIES,
+  TEXTING_STYLES,
+} from "./types.js";
+
+const REPLICATE_API_TOKEN = defineSecret("REPLICATE_API_TOKEN");
+const OPENAI_API_KEY = defineSecret("OPENAI_API_KEY");
+
+function validate(raw: unknown): PersonaInput {
+  if (raw === null || typeof raw !== "object") {
+    throw new HttpsError("invalid-argument", "Persona input must be an object.");
+  }
+  const data = raw as Record<string, unknown>;
+
+  const displayName = String(data.displayName ?? "").trim();
+  if (displayName.length === 0 || displayName.length > 40) {
+    throw new HttpsError("invalid-argument", "displayName must be 1–40 chars.");
+  }
+
+  if (!RELATIONSHIPS.has(data.relationship as Relationship)) {
+    throw new HttpsError("invalid-argument", "Unknown relationship.");
+  }
+  if (!GENDERS.has(data.gender as Gender)) {
+    throw new HttpsError("invalid-argument", "Unknown gender.");
+  }
+  if (!TEXTING_STYLES.has(data.textingStyle as TextingStyle)) {
+    throw new HttpsError("invalid-argument", "Unknown textingStyle.");
+  }
+  if (!TEXTING_FREQUENCIES.has(data.textingFrequency as TextingFrequency)) {
+    throw new HttpsError("invalid-argument", "Unknown textingFrequency.");
+  }
+
+  const age = Number(data.age);
+  if (!Number.isInteger(age) || age < 18 || age > 120) {
+    throw new HttpsError("invalid-argument", "age must be 18–120.");
+  }
+
+  const traits = Array.isArray(data.personalityTraits) ?
+    data.personalityTraits.map(String) :
+    [];
+  if (traits.length < 2 || traits.length > 6) {
+    throw new HttpsError("invalid-argument", "Pick 2–6 personality traits.");
+  }
+
+  const interests = Array.isArray(data.interests) ?
+    data.interests.map(String) :
+    [];
+  if (interests.length < 1 || interests.length > 8) {
+    throw new HttpsError("invalid-argument", "Pick 1–8 interests.");
+  }
+
+  const appearance = String(data.appearancePrompt ?? "").trim();
+  if (appearance.length < 12 || appearance.length > 1500) {
+    throw new HttpsError(
+      "invalid-argument",
+      "appearancePrompt must be 12–1500 chars."
+    );
+  }
+
+  return {
+    displayName,
+    relationship: data.relationship as Relationship,
+    age,
+    gender: data.gender as Gender,
+    personalityTraits: traits,
+    interests,
+    textingStyle: data.textingStyle as TextingStyle,
+    textingFrequency: data.textingFrequency as TextingFrequency,
+    appearancePrompt: appearance,
+  };
+}
+
+// Wipe everything under `personas/{uid}/` so a regenerate doesn't accumulate
+// orphaned reference/portrait files from prior attempts.
+async function deletePriorPersonaAssets(uid: string): Promise<void> {
+  await getStorage().bucket().deleteFiles({prefix: `personas/${uid}/`});
+}
+
+export const onboardCreatePersona = onCall(
+  {
+    region: "us-central1",
+    secrets: [REPLICATE_API_TOKEN, OPENAI_API_KEY],
+    // 10 min — reference (high quality) runs first; headshot + full body
+    // (medium) run in parallel after. Client timeout in
+    // FirebasePersonaBackend.callOnMain must be ≥ this value.
+    timeoutSeconds: 600,
+    memory: "1GiB",
+  },
+  async (request): Promise<OnboardCreatePersonaResponse> => {
+    const uid = request.auth?.uid;
+    if (!uid) {
+      throw new HttpsError("unauthenticated", "Sign in first.");
+    }
+
+    const input = validate(request.data);
+
+    logger.info("onboardCreatePersona: starting", {
+      uid,
+      displayName: input.displayName,
+      gender: input.gender,
+      relationship: input.relationship,
+      emulated: process.env.FUNCTIONS_EMULATOR === "true",
+    });
+
+    // Bucket cleanup runs in parallel with the slowest single Replicate call;
+    // savePersonaImage uses UUID-suffixed filenames, so the in-flight delete
+    // can't race the new reference write.
+    const cleanupPromise = deletePriorPersonaAssets(uid);
+
+    const replicate = makeReplicateClient(REPLICATE_API_TOKEN.value());
+    const openai = new OpenAI({apiKey: OPENAI_API_KEY.value()});
+
+    // 1) Reference sheet (slowest single Replicate call, ~30s) runs in
+    //    parallel with backstory generation (one OpenAI call, ~5s) so the
+    //    text generation hides under the image's wall-clock cost.
+    logger.info("onboardCreatePersona: generating reference + backstory", {uid});
+    const [referenceBytes, backstory] = await Promise.all([
+      runReplicateImage(replicate, {
+        prompt: buildReferencePrompt(input),
+        aspectRatio: "3:2",
+        quality: "high",
+        uid,
+      }),
+      generateBackstory({input, uid, openai}),
+    ]);
+
+    // Surface any cleanup failure before we start saving new files.
+    await cleanupPromise;
+
+    const reference = await savePersonaImage({
+      uid,
+      bytes: referenceBytes,
+      kind: "reference",
+    });
+
+    // The reference is our identity anchor for both derived images. We pass
+    // it as a data URI so Replicate doesn't need a publicly reachable URL —
+    // works the same regardless of bucket permissions or signed-URL creds.
+    const referenceInputURI = bytesToDataURI(referenceBytes);
+
+    // 2 + 3) Headshot (square close-up) + full body (portrait full figure).
+    logger.info("onboardCreatePersona: generating headshot + full body", {uid});
+    const [headshot, fullBody] = await Promise.all([
+      runReplicateImage(replicate, {
+        prompt: buildHeadshotPrompt(input),
+        aspectRatio: "1:1",
+        quality: "medium",
+        inputImages: [referenceInputURI],
+        uid,
+      }).then((bytes) =>
+        savePersonaImage({uid, bytes, kind: "headshot"})
+      ),
+      runReplicateImage(replicate, {
+        prompt: buildFullBodyPrompt(input),
+        aspectRatio: "2:3",
+        quality: "medium",
+        inputImages: [referenceInputURI],
+        uid,
+      }).then((bytes) =>
+        savePersonaImage({uid, bytes, kind: "fullbody"})
+      ),
+    ]);
+
+    const now = FieldValue.serverTimestamp();
+    // Persona doc + lifeClock seed in parallel — independent writes.
+    // The lifeClock seed primes the proactive scheduler so this user's
+    // first cron tick can fire a ping (subject to the probability formula).
+    await Promise.all([
+      getFirestore()
+        .doc(`users/${uid}/persona/main`)
+        .set({
+          ...input,
+          backstory,
+          referenceStoragePath: reference.storagePath,
+          referenceURL: reference.signedURL,
+          headshotStoragePath: headshot.storagePath,
+          headshotURL: headshot.signedURL,
+          fullBodyStoragePath: fullBody.storagePath,
+          fullBodyURL: fullBody.signedURL,
+          createdAt: now,
+          updatedAt: now,
+        }),
+      mirrorToLifeClock(uid, {textingFrequency: input.textingFrequency}),
+    ]);
+
+    logger.info("onboardCreatePersona: complete", {
+      uid,
+      reference: reference.storagePath,
+      headshot: headshot.storagePath,
+      fullBody: fullBody.storagePath,
+    });
+
+    return {
+      personaId: "main",
+      referenceURL: reference.signedURL,
+      referenceStoragePath: reference.storagePath,
+      headshotURL: headshot.signedURL,
+      headshotStoragePath: headshot.storagePath,
+      fullBodyURL: fullBody.signedURL,
+      fullBodyStoragePath: fullBody.storagePath,
+    };
+  }
+);

@@ -1,0 +1,168 @@
+import {Gender} from "../persona/types.js";
+import {PersonaContext} from "./types.js";
+
+const GENDER_SUBJECT: Record<Gender, string> = {
+  woman: "woman",
+  man: "man",
+  nonbinary: "androgynous person",
+};
+
+/**
+ * Builds the Replicate prompt for a chat-time photo. gpt-image-2 follows
+ * imperative directives extremely well, so this prompt is dense and rigid:
+ * photo-taking logic, identity lock, real-camera aesthetic, exclusions.
+ *
+ * The conceit is that the persona is sending a photo *they just took with
+ * their phone*, so the image must obey real photo-taking logic: a person
+ * can't take a photo of themselves while casually scrolling a different
+ * phone. That's the most common generative failure mode (the "stock photo
+ * of a woman holding a phone in her kitchen") and we forbid it explicitly.
+ *
+ * Identity (face, hair, skin tone, age) is locked by the reference image
+ * fed in as `inputImages`; this prompt only describes context + photo
+ * geometry + aesthetic.
+ */
+export function buildChatPhotoPrompt(
+  persona: PersonaContext,
+  scene: string
+): string {
+  const subject = persona.age ?
+    `${persona.age} year old ${GENDER_SUBJECT[persona.gender] ?? "person"}` :
+    GENDER_SUBJECT[persona.gender] ?? "person";
+  return [
+    `A photorealistic smartphone snapshot of a ${subject}, the same exact ` +
+      "person as in the reference image, captured on their own phone moments " +
+      "ago and texted to a friend.",
+    "",
+    `Scene: ${scene}.`,
+    "",
+    "=== PHOTO-TAKING LOGIC ===",
+    "This image is supposedly taken by the person in it. Pick exactly ONE of " +
+      "these four framings, whichever fits the scene best, and obey it strictly:",
+    "",
+    "(a) FRONT-CAMERA SELFIE — subject's face and upper body close to the " +
+      "lens (30-50cm subject distance). Mild wide-angle distortion typical " +
+      "of a phone front camera (slight nose-forward effect, ears appear " +
+      "smaller). The arm holding the phone may be visible at the bottom or " +
+      "edge of the frame as a natural anchor. Eye contact with the lens is " +
+      "optional.",
+    "",
+    "(b) MIRROR SELFIE — subject visible in a mirror, half or full body. " +
+      "The phone IS visible in the mirror, held in front of the face or at " +
+      "chest height, because that phone is the camera taking the picture. " +
+      "Bathroom, bedroom, hallway, or gym mirror with realistic surroundings.",
+    "",
+    "(c) POV / NO-FACE — point-of-view from the subject's eyes. You see " +
+      "their hands, their lap, food on the table, a pet, scenery, the view " +
+      "out a window. Their face is NOT in frame. This is the persona showing " +
+      "the user something they are looking at.",
+    "",
+    "(d) CANDID BY A FRIEND — the subject is doing the activity in the " +
+      "scene, captured a moment ago by someone they are with. NO phone is " +
+      "visible anywhere in the frame. Slight motion blur or imperfect " +
+      "timing is fine.",
+    "",
+    "=== HARD RULES — VIOLATIONS RUIN THE ILLUSION ===",
+    "- NEVER show the subject holding, scrolling, or looking at a phone " +
+      "unless the phone IS the camera (framings a or b only).",
+    "- A person sitting in a kitchen, on a couch, or in bed casually using " +
+      "their phone is FORBIDDEN here, because that phone would have to be " +
+      "the one taking this picture — a physical impossibility.",
+    "- No second phone, no laptop with the subject's face on screen, no " +
+      "tripod or selfie-stick (this is a real instant phone snap, not a vlog).",
+    "",
+    "=== IDENTITY LOCK (treat the reference image as ground truth) ===",
+    "- Face structure, jawline, nose shape, eye shape, lip shape: identical " +
+      "to the reference.",
+    "- Hair: identical color, length, texture, style.",
+    "- Eyes: identical color.",
+    "- Skin: identical tone and undertone, including any visible freckles, " +
+      "moles, or birthmarks present in the reference.",
+    "- Apparent age: identical.",
+    "- Body type and build: identical.",
+    "- Do NOT 'improve' the face. Match the reference's natural asymmetries " +
+      "and imperfections precisely.",
+    "",
+    "=== CAMERA AND LENS ===",
+    "- Small smartphone sensor look. Subtle digital grain in shadows, slight " +
+      "on-device JPEG oversharpening, mild chromatic aberration on " +
+      "high-contrast edges. NOT clean medium-format file output.",
+    "- Lens: roughly 24-28mm equivalent (front camera) or 24mm equivalent " +
+      "(rear). NEVER 85mm portrait-lens compression. NEVER cinematic " +
+      "anamorphic.",
+    "- Mild barrel distortion at the frame edges, especially on selfies.",
+    "",
+    "=== LIGHTING ===",
+    "- Exactly ONE dominant ambient source: window daylight, overcast sky, " +
+      "interior tungsten, restaurant pendant, candlelight, screen glow. " +
+      "Whatever fits the scene.",
+    "- Mixed color temperatures are realistic and welcome (warm interior + " +
+      "cool window light combine like real life).",
+    "- NEVER softbox, NEVER ring light unless explicitly part of the scene, " +
+      "NEVER three-point studio lighting (key + fill + rim).",
+    "- Exposure imperfect: a slight blown highlight on a window, slight " +
+      "muddy shadow under a chin or in a corner. Real phone auto-exposure.",
+    "- White balance slightly off in the way phone auto-WB lands.",
+    "",
+    "=== COMPOSITION ===",
+    "- Slightly off-center, slightly tilted, slightly handheld. NOT planned, " +
+      "NOT centered, NOT magazine-grade.",
+    "- Head can be cropped at the top, an arm can run off-frame, a corner " +
+      "can be empty. This is a real instant capture.",
+    "- Rule-of-thirds violations are FINE.",
+    "- One genuine moment, not a posed sequence.",
+    "",
+    "=== SKIN, FACE, HAIR, OUTFIT REALISM ===",
+    "- Visible skin texture: pores, faint fine lines, normal asymmetry, " +
+      "mild eye bags if present in reference. NO smoothing, NO airbrushing, " +
+      "NO beauty filter.",
+    "- Hair has individual flyaways and natural strand variation. Not " +
+      "every-strand-perfect.",
+    "- Eyes have natural moisture, faint redness in the sclera, normal " +
+      "tear line. NOT glistening glamour-shot eyes.",
+    "- Outfit appropriate for the scene: simple, lived-in, slightly " +
+      "wrinkled. NO fashion-shoot styling, NO color-coordinated outfits.",
+    "",
+    "=== ENVIRONMENT ===",
+    "- Real, lived-in backgrounds. A coffee mug, a charger cable, a folded " +
+      "blanket, a half-read book, a dish in the sink — small mundane " +
+      "details that signal a real space.",
+    "- Architecture and furniture consistent with the scene's location and " +
+      "the subject's apparent life.",
+    "- People in the background may be partially visible, slightly out of " +
+      "focus, or blurry from movement.",
+    "",
+    "=== HARD EXCLUSIONS ===",
+    "- No studio lighting of any kind.",
+    "- No magazine-cover composition or symmetry.",
+    "- No model pose (hand on hip, exaggerated smile, body angled for camera).",
+    "- No plastic skin, no glass-smooth texture, no perfect symmetry.",
+    "- No stock-photo lifestyle clichés.",
+    "- No watermarks, no text overlays, no logos, no captions, no Getty/" +
+      "Shutterstock signatures.",
+    "- No multiple identical-looking people in the background.",
+    "- No HDR over-processing, no AI-typical 'overcooked' look.",
+    "",
+    "Output: a single photorealistic image that could pass as a real " +
+      "iPhone photo just texted from one friend to another.",
+  ].join("\n");
+}
+
+// Pulls the first `[photo: ...]` marker out of the model's reply. Returns
+// the cleaned text (marker removed, surrounding blank line collapsed) and
+// the extracted scene if present. Multiple markers collapse to the first;
+// extras are silently stripped.
+export function extractPhotoIntent(text: string): {
+  cleaned: string;
+  scene: string | null;
+} {
+  const re = /\[photo:\s*([^\]\n]+?)\s*\]/i;
+  const match = text.match(re);
+  if (!match) return {cleaned: text, scene: null};
+  const scene = match[1].trim();
+  const cleaned = text
+    .replace(/\[photo:\s*[^\]\n]+?\s*\]/gi, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  return {cleaned, scene: scene.length > 0 ? scene : null};
+}
