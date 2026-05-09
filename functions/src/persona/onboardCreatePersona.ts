@@ -178,14 +178,42 @@ export const onboardCreatePersona = onCall(
     try {
       return await runOnboard({uid, input});
     } catch (err) {
+      let userMessage: string;
+      let outboundError: HttpsError;
       if (err instanceof SensitiveContentError) {
         logger.warn("onboardCreatePersona: persistent sensitive content", {uid});
-        throw new HttpsError(
-          "failed-precondition",
-          "We couldn't generate this persona. Please describe the appearance differently."
-        );
+        userMessage =
+          "We couldn't generate this persona. Please describe the appearance differently.";
+        outboundError = new HttpsError("failed-precondition", userMessage);
+      } else if (err instanceof HttpsError) {
+        userMessage = err.message;
+        outboundError = err;
+      } else {
+        userMessage = "Generation failed.";
+        outboundError = new HttpsError("internal", userMessage);
       }
-      throw err;
+
+      // Best-effort failure write so the iOS listener can resolve to .failed.
+      // Swallow update errors — if Firestore is itself down, we still rethrow
+      // the original cause to the caller.
+      await getFirestore()
+        .doc(`users/${uid}/persona/main`)
+        .update({
+          job: {
+            kind: "create",
+            status: "failed",
+            startedAt: FieldValue.serverTimestamp(),
+            error: userMessage,
+          },
+        })
+        .catch((updateErr) => {
+          logger.error("onboardCreatePersona: failure-state write failed", {
+            uid,
+            updateErr,
+          });
+        });
+
+      throw outboundError;
     }
   }
 );
@@ -195,6 +223,21 @@ async function runOnboard(args: {
   input: PersonaInput;
 }): Promise<OnboardCreatePersonaResponse> {
   const {uid, input} = args;
+  const docRef = getFirestore().doc(`users/${uid}/persona/main`);
+
+  // Write the doc upfront so the iOS client's Firestore listener has
+  // something to attach to even if the network call dies before we return.
+  // This wipes any prior orphaned state on this UID — onboarding is the
+  // only place a fresh persona is born, so `set` (not `update`) is correct.
+  await docRef.set({
+    ...input,
+    regenerateCount: 0,
+    job: {
+      kind: "create",
+      status: "running",
+      startedAt: FieldValue.serverTimestamp(),
+    },
+  });
 
   // Bucket cleanup runs in parallel with the slowest single Replicate call;
   // savePersonaImage uses UUID-suffixed filenames, so the in-flight delete
@@ -254,24 +297,21 @@ async function runOnboard(args: {
   ]);
 
   const now = FieldValue.serverTimestamp();
-  // Persona doc + lifeClock seed in parallel — independent writes.
-  // The lifeClock seed primes the proactive scheduler so this user's
-  // first cron tick can fire a ping (subject to the probability formula).
+  // Final write replaces `job` with a delete sentinel and fills in all
+  // generated fields. lifeClock seed runs in parallel — independent write.
   await Promise.all([
-    getFirestore()
-      .doc(`users/${uid}/persona/main`)
-      .set({
-        ...input,
-        backstory,
-        referenceStoragePath: reference.storagePath,
-        referenceURL: reference.signedURL,
-        headshotStoragePath: headshot.storagePath,
-        headshotURL: headshot.signedURL,
-        fullBodyStoragePath: fullBody.storagePath,
-        fullBodyURL: fullBody.signedURL,
-        createdAt: now,
-        updatedAt: now,
-      }),
+    docRef.update({
+      backstory,
+      referenceStoragePath: reference.storagePath,
+      referenceURL: reference.signedURL,
+      headshotStoragePath: headshot.storagePath,
+      headshotURL: headshot.signedURL,
+      fullBodyStoragePath: fullBody.storagePath,
+      fullBodyURL: fullBody.signedURL,
+      createdAt: now,
+      updatedAt: now,
+      job: FieldValue.delete(),
+    }),
     mirrorToLifeClock(uid, {textingFrequency: input.textingFrequency}),
   ]);
 
@@ -295,5 +335,6 @@ async function runOnboard(args: {
     headshotStoragePath: headshot.storagePath,
     fullBodyURL: fullBody.signedURL,
     fullBodyStoragePath: fullBody.storagePath,
+    regenerateCount: 0,
   };
 }
