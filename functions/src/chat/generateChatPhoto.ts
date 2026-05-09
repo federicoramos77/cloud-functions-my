@@ -17,7 +17,7 @@ import {
 } from "../persona/personaImageGen.js";
 import {downloadPersonaReferenceAsDataURI} from "../persona/personaReference.js";
 import {sanitizeChatScene} from "../persona/personaPromptSanitizer.js";
-import {buildChatPhotoPrompt} from "./photoPrompt.js";
+import {buildChatPhotoPrompt, buildChatPhotoScenePrompt} from "./photoPrompt.js";
 
 const REPLICATE_API_TOKEN = defineSecret("REPLICATE_API_TOKEN");
 const OPENAI_API_KEY = defineSecret("OPENAI_API_KEY");
@@ -26,6 +26,42 @@ const OPENAI_API_KEY = defineSecret("OPENAI_API_KEY");
 // flags it, ask gpt-5.4-mini to rewrite the scene into a moderation-safe
 // equivalent and try once more. Transient retries already happen inside
 // runReplicateImage.
+// Same as `generateChatPhotoWithSanitizeRetry` but for the POV path —
+// no reference image is attached because the persona's body is not in
+// frame, so there's no identity to lock.
+async function generateChatScenePhotoWithSanitizeRetry(args: {
+  replicate: Replicate;
+  openai: OpenAI;
+  persona: PersonaContext;
+  scene: string;
+  uid: string;
+}): Promise<Buffer> {
+  const {replicate, openai, persona, scene, uid} = args;
+  const baseOpts = {
+    aspectRatio: "2:3" as const,
+    quality: "low" as const,
+    uid,
+  };
+  try {
+    return await runReplicateImage(replicate, {
+      ...baseOpts,
+      prompt: buildChatPhotoScenePrompt(persona, scene),
+    });
+  } catch (err) {
+    if (!(err instanceof SensitiveContentError)) throw err;
+    logger.warn("generateChatPhoto: scene flagged (pov), sanitizing", {uid});
+    const sanitizedScene = await sanitizeChatScene({
+      original: scene,
+      openai,
+      uid,
+    });
+    return await runReplicateImage(replicate, {
+      ...baseOpts,
+      prompt: buildChatPhotoScenePrompt(persona, sanitizedScene),
+    });
+  }
+}
+
 async function generateChatPhotoWithSanitizeRetry(args: {
   replicate: Replicate;
   openai: OpenAI;
@@ -115,6 +151,9 @@ export const generateChatPhoto = onCall<unknown, Promise<GenerateChatPhotoRespon
       age: typeof p.age === "number" && Number.isInteger(p.age) ? p.age : undefined,
     } as PersonaContext;
 
+    const framingRaw = String(data.framing ?? "selfie").trim().toLowerCase();
+    const framing: "selfie" | "pov" = framingRaw === "pov" ? "pov" : "selfie";
+
     const DAILY_IMAGE_CAP = 5;
     const DEDUP_RING_SIZE = 20;
     const today = new Date().toISOString().slice(0, 10);
@@ -141,27 +180,39 @@ export const generateChatPhoto = onCall<unknown, Promise<GenerateChatPhotoRespon
     }
 
     try {
-      const personaSnap = await getFirestore()
-        .doc(`users/${uid}/persona/main`)
-        .get();
-      const personaDoc = personaSnap.data() as PersonaDoc | undefined;
-      if (!personaDoc?.referenceStoragePath) {
-        throw new Error("persona reference not found");
-      }
-      const referenceURI = await downloadPersonaReferenceAsDataURI(
-        personaDoc.referenceStoragePath
-      );
       const replicate = makeReplicateClient(REPLICATE_API_TOKEN.value());
       const openai = new OpenAI({apiKey: OPENAI_API_KEY.value()});
-      const bytes = await generateChatPhotoWithSanitizeRetry({
-        replicate,
-        openai,
-        persona,
-        scene,
-        referenceURI,
-        uid,
-      });
-      logger.info("generateChatPhoto: complete", {uid, sceneLen: scene.length});
+
+      let bytes: Buffer;
+      if (framing === "selfie") {
+        const personaSnap = await getFirestore()
+          .doc(`users/${uid}/persona/main`)
+          .get();
+        const personaDoc = personaSnap.data() as PersonaDoc | undefined;
+        if (!personaDoc?.referenceStoragePath) {
+          throw new Error("persona reference not found");
+        }
+        const referenceURI = await downloadPersonaReferenceAsDataURI(
+          personaDoc.referenceStoragePath
+        );
+        bytes = await generateChatPhotoWithSanitizeRetry({
+          replicate,
+          openai,
+          persona,
+          scene,
+          referenceURI,
+          uid,
+        });
+      } else {
+        bytes = await generateChatScenePhotoWithSanitizeRetry({
+          replicate,
+          openai,
+          persona,
+          scene,
+          uid,
+        });
+      }
+      logger.info("generateChatPhoto: complete", {uid, framing, sceneLen: scene.length});
       try {
         const newRing = [intentId, ...recent].slice(0, DEDUP_RING_SIZE);
         await Promise.all([
@@ -182,7 +233,7 @@ export const generateChatPhoto = onCall<unknown, Promise<GenerateChatPhotoRespon
         mimeType: "image/webp",
       };
     } catch (err) {
-      logger.error("generateChatPhoto: failed", {uid, err: String(err)});
+      logger.error("generateChatPhoto: failed", {uid, framing, err: String(err)});
       return {ok: false, errorCode: "photo_failed"};
     }
   }
