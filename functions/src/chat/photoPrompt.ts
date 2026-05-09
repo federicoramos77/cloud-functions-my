@@ -191,3 +191,72 @@ export function extractPhotoIntent(text: string): {
 }
 
 export type {PhotoFraming};
+
+/**
+ * Builds the Replicate prompt for a chat-time POV photo — first-person
+ * view of what the persona is looking at, with no body parts (except
+ * possibly a hand at the bottom edge) in frame. No reference image is
+ * fed in: there's no identity to lock when the subject isn't visible.
+ *
+ * Drops the IDENTITY LOCK and the (a)/(b)/(d) framings from the selfie
+ * prompt, keeps the rest of the camera/lighting/composition discipline.
+ */
+export function buildChatPhotoScenePrompt(
+  persona: PersonaContext,
+  scene: string
+): string {
+  const subject = persona.age ?
+    `${persona.age} year old ${GENDER_SUBJECT[persona.gender] ?? "person"}` :
+    GENDER_SUBJECT[persona.gender] ?? "person";
+  return [
+    `A casual, mundane first-person phone snapshot from the perspective of a ${subject}. ` +
+      "They held up their phone and took a quick shot of what they're looking at right now to send to a friend. " +
+      "The photographer is NOT in frame except possibly their hand holding something at the bottom edge.",
+    "",
+    "VIBE REFERENCE: BeReal, iMessage thread between friends, Snapchat memory, casual photo dump. " +
+      "NOT: Instagram grid, magazine editorial, fashion lookbook, influencer post.",
+    "",
+    `Scene: ${scene}.`,
+    "",
+    "=== HARD RULES — VIOLATIONS RUIN THE ILLUSION ===",
+    "- The photographer is NOT visible. No face, no full body, no torso — at most their hand " +
+      "or fingers holding an object near the bottom edge of the frame.",
+    "- No mirror reflections of a person.",
+    "- No second phone, no laptop with a person's face on screen, no tripod or selfie-stick.",
+    "",
+    "=== CAMERA AND LENS ===",
+    "- Auto-everything, two-second capture. Looks like 80% of someone's camera roll.",
+    "- Wide-ish phone lens (24-28mm equivalent). Mild barrel distortion at the frame edges. " +
+      "Slight on-device sharpening, faint digital noise in shadows.",
+    "- Flat, normal phone-camera look. No portrait-lens compression, no cinematic feel.",
+    "",
+    "=== LIGHTING ===",
+    "- Exactly ONE dominant ambient source: window daylight, overcast sky, interior tungsten, " +
+      "restaurant pendant, candlelight, screen glow. Whatever fits the scene.",
+    "- Mixed color temperatures are realistic and welcome.",
+    "- NEVER softbox, NEVER ring light unless explicitly part of the scene, NEVER three-point studio lighting.",
+    "- Exposure imperfect: slight blown highlight or muddy shadow. Real phone auto-exposure.",
+    "",
+    "=== COMPOSITION ===",
+    "- Slightly off-center, slightly tilted, slightly handheld. NOT planned, NOT magazine-grade.",
+    "- Edges of objects can be cropped, a corner can be empty. Real instant capture.",
+    "- One genuine moment.",
+    "",
+    "=== ENVIRONMENT ===",
+    "- Real, lived-in backgrounds. Mundane details that signal a real space.",
+    "- Architecture and furniture consistent with the scene's location.",
+    "",
+    "=== FAILURE STATE ===",
+    "If the result could plausibly enter a community photography contest, you have FAILED. " +
+      "Target a forgettable photo — the kind a user would swipe past in their iMessage thread.",
+    "",
+    "=== HARD EXCLUSIONS ===",
+    "- No studio lighting of any kind.",
+    "- No watermarks, no text overlays, no logos, no captions.",
+    "- No HDR over-processing, no AI-typical 'overcooked' look.",
+    "- No human face or body of any subject — even bystanders should be partially out of frame, " +
+      "blurred, or absent unless the scene specifically calls for them.",
+    "",
+    "Output: a single photorealistic image that could pass as a real iPhone POV photo just texted from one friend to another.",
+  ].join("\n");
+}
