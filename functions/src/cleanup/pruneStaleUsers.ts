@@ -1,12 +1,16 @@
 import {onSchedule} from "firebase-functions/v2/scheduler";
 import * as logger from "firebase-functions/logger";
+import {defineString} from "firebase-functions/params";
 import {getFirestore, Timestamp} from "firebase-admin/firestore";
 import {getStorage} from "firebase-admin/storage";
 
 const STALE_DAYS = 30;
 const MIN_ACCOUNT_AGE_DAYS = 7;
 const BATCH_LIMIT = 200;
+const DELETE_BATCH_SIZE = 450;
 const DAY_MS = 24 * 60 * 60 * 1000;
+
+const pruneDryRunParam = defineString("PRUNE_DRY_RUN", {default: ""});
 
 interface UserRecord {
   uid: string;
@@ -57,19 +61,24 @@ async function pruneOne(uid: string, dryRun: boolean): Promise<void> {
     logger.warn("pruneStaleUsers: storage delete failed", {uid, err: String(err)});
   });
 
-  // Subcollections.
+  // Subcollections. A Firestore batch is hard-capped at 500 ops, so chunk
+  // listDocuments() output to avoid silently leaving subcollections behind
+  // when one ever grows past the cap.
   for (const coll of subcollections) {
     const docs = await coll.listDocuments();
     if (docs.length === 0) continue;
-    const batch = db.batch();
-    for (const d of docs) batch.delete(d);
-    await batch.commit().catch((err) => {
-      logger.warn("pruneStaleUsers: subcollection delete failed", {
-        uid,
-        coll: coll.id,
-        err: String(err),
+    for (let i = 0; i < docs.length; i += DELETE_BATCH_SIZE) {
+      const slice = docs.slice(i, i + DELETE_BATCH_SIZE);
+      const batch = db.batch();
+      for (const d of slice) batch.delete(d);
+      await batch.commit().catch((err) => {
+        logger.warn("pruneStaleUsers: subcollection delete failed", {
+          uid,
+          coll: coll.id,
+          err: String(err),
+        });
       });
-    });
+    }
   }
 
   await userRef.delete().catch((err) => {
@@ -88,7 +97,7 @@ export const pruneStaleUsers = onSchedule(
     memory: "512MiB",
   },
   async (): Promise<void> => {
-    const dryRun = process.env.PRUNE_DRY_RUN === "1";
+    const dryRun = pruneDryRunParam.value() === "1";
     const now = Date.now();
     const minAgeCutoff = Timestamp.fromMillis(now - MIN_ACCOUNT_AGE_DAYS * DAY_MS);
 
