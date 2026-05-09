@@ -39,9 +39,8 @@ export const regeneratePersonaImages = onCall(
       throw new HttpsError("unauthenticated", "Sign in first.");
     }
 
-    const personaSnap = await getFirestore()
-      .doc(`users/${uid}/persona/main`)
-      .get();
+    const docRef = getFirestore().doc(`users/${uid}/persona/main`);
+    const personaSnap = await docRef.get();
     const persona = personaSnap.data() as PersonaDoc | undefined;
     if (!persona) {
       throw new HttpsError(
@@ -50,26 +49,41 @@ export const regeneratePersonaImages = onCall(
       );
     }
 
-    logger.info("regeneratePersonaImages: starting", {uid});
+    const currentCount = persona.regenerateCount ?? 0;
+    if (currentCount >= 3) {
+      throw new HttpsError(
+        "failed-precondition",
+        "You've reached the regenerate limit."
+      );
+    }
 
-    // Pull the reference up front so a missing/orphaned reference fails
-    // *before* we burn any Replicate runs.
-    const referenceInputURI = await downloadPersonaReferenceAsDataURI(
-      persona.referenceStoragePath
-    );
+    logger.info("regeneratePersonaImages: starting", {uid, currentCount});
 
-    const replicate = makeReplicateClient(REPLICATE_API_TOKEN.value());
+    // Mark the doc as in-flight so the iOS listener can attach.
+    await docRef.update({
+      job: {
+        kind: "regenerateImages",
+        status: "running",
+        startedAt: FieldValue.serverTimestamp(),
+      },
+    });
 
-    // Cleanup runs alongside the Replicate calls; UUID-suffixed save paths
-    // mean the in-flight delete can't race the new files. We await the
-    // cleanup before saving so its failure surfaces, not silently dropped.
-    const cleanupPromise = deletePersonaDerivedAssets(uid);
-
-    logger.info("regeneratePersonaImages: generating headshot + full body", {uid});
-    let headshotBytes: Buffer;
-    let fullBodyBytes: Buffer;
     try {
-      [headshotBytes, fullBodyBytes] = await Promise.all([
+      // Pull the reference up front so a missing/orphaned reference fails
+      // *before* we burn any Replicate runs.
+      const referenceInputURI = await downloadPersonaReferenceAsDataURI(
+        persona.referenceStoragePath
+      );
+
+      const replicate = makeReplicateClient(REPLICATE_API_TOKEN.value());
+
+      // Cleanup runs alongside the Replicate calls; UUID-suffixed save paths
+      // mean the in-flight delete can't race the new files. We await the
+      // cleanup before saving so its failure surfaces, not silently dropped.
+      const cleanupPromise = deletePersonaDerivedAssets(uid);
+
+      logger.info("regeneratePersonaImages: generating headshot + full body", {uid});
+      const [headshotBytes, fullBodyBytes] = await Promise.all([
         runReplicateImage(replicate, {
           prompt: buildHeadshotPrompt(persona),
           aspectRatio: "1:1",
@@ -85,49 +99,71 @@ export const regeneratePersonaImages = onCall(
           uid,
         }),
       ]);
-    } catch (err) {
-      if (err instanceof SensitiveContentError) {
-        // The headshot/fullbody prompts only contain age + gender, so there's
-        // no user text to sanitize — the reference image itself is the input
-        // that got flagged. Surface a clear error to the client.
-        logger.warn("regeneratePersonaImages: sensitive content", {uid});
-        throw new HttpsError(
-          "failed-precondition",
-          "We couldn't regenerate this persona's images. Try again later."
-        );
-      }
-      throw err;
-    }
 
-    await cleanupPromise;
+      await cleanupPromise;
 
-    const [headshot, fullBody] = await Promise.all([
-      savePersonaImage({uid, bytes: headshotBytes, kind: "headshot"}),
-      savePersonaImage({uid, bytes: fullBodyBytes, kind: "fullbody"}),
-    ]);
+      const [headshot, fullBody] = await Promise.all([
+        savePersonaImage({uid, bytes: headshotBytes, kind: "headshot"}),
+        savePersonaImage({uid, bytes: fullBodyBytes, kind: "fullbody"}),
+      ]);
 
-    await getFirestore()
-      .doc(`users/${uid}/persona/main`)
-      .update({
+      await docRef.update({
         headshotStoragePath: headshot.storagePath,
         headshotURL: headshot.signedURL,
         fullBodyStoragePath: fullBody.storagePath,
         fullBodyURL: fullBody.signedURL,
+        regenerateCount: FieldValue.increment(1),
         updatedAt: FieldValue.serverTimestamp(),
+        job: FieldValue.delete(),
       });
 
-    logger.info("regeneratePersonaImages: complete", {
-      uid,
-      headshot: headshot.storagePath,
-      fullBody: fullBody.storagePath,
-    });
+      logger.info("regeneratePersonaImages: complete", {
+        uid,
+        headshot: headshot.storagePath,
+        fullBody: fullBody.storagePath,
+      });
 
-    return {
-      personaId: "main",
-      headshotURL: headshot.signedURL,
-      headshotStoragePath: headshot.storagePath,
-      fullBodyURL: fullBody.signedURL,
-      fullBodyStoragePath: fullBody.storagePath,
-    };
+      return {
+        personaId: "main",
+        headshotURL: headshot.signedURL,
+        headshotStoragePath: headshot.storagePath,
+        fullBodyURL: fullBody.signedURL,
+        fullBodyStoragePath: fullBody.storagePath,
+        regenerateCount: currentCount + 1,
+      };
+    } catch (err) {
+      let userMessage: string;
+      let outboundError: HttpsError;
+      if (err instanceof SensitiveContentError) {
+        logger.warn("regeneratePersonaImages: sensitive content", {uid});
+        userMessage =
+          "We couldn't regenerate this persona's images. Try again later.";
+        outboundError = new HttpsError("failed-precondition", userMessage);
+      } else if (err instanceof HttpsError) {
+        userMessage = err.message;
+        outboundError = err;
+      } else {
+        userMessage = "Regenerate failed.";
+        outboundError = new HttpsError("internal", userMessage);
+      }
+
+      await docRef
+        .update({
+          job: {
+            kind: "regenerateImages",
+            status: "failed",
+            startedAt: FieldValue.serverTimestamp(),
+            error: userMessage,
+          },
+        })
+        .catch((updateErr) => {
+          logger.error("regeneratePersonaImages: failure-state write failed", {
+            uid,
+            updateErr,
+          });
+        });
+
+      throw outboundError;
+    }
   }
 );
