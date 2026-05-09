@@ -1,9 +1,20 @@
-import {Gender, PersonaInput} from "./types.js";
+import {Gender} from "./types.js";
 
 // Prompts for the user-visible persona images (headshot + full body).
 // These are derived from the reference sheet — the reference is fed back
 // as `input_images` so the face, body, hair, skin tone, and overall
 // identity stay locked across the two derived images.
+
+/**
+ * Minimal projection of a persona that the portrait prompt builders need.
+ * Both `PersonaInput` (onboarding payload) and `PersonaDoc` (Firestore
+ * doc) satisfy this shape structurally, so the prompt builders work
+ * uniformly across the create + regenerate flows without casts.
+ */
+export interface PortraitSubject {
+  age: number;
+  gender: Gender;
+}
 
 const GENDER_SUBJECT: Record<Gender, string> = {
   woman: "woman",
@@ -11,13 +22,13 @@ const GENDER_SUBJECT: Record<Gender, string> = {
   nonbinary: "androgynous person",
 };
 
-function subjectFor(input: PersonaInput): string {
-  return `${input.age} year old ${GENDER_SUBJECT[input.gender] ?? "person"}`;
+function subjectFor(subject: PortraitSubject): string {
+  return `${subject.age} year old ${GENDER_SUBJECT[subject.gender] ?? "person"}`;
 }
 
-export function buildHeadshotPrompt(input: PersonaInput): string {
+export function buildHeadshotPrompt(subject: PortraitSubject): string {
   return [
-    `Natural candid headshot photograph of a ${subjectFor(input)}, ` +
+    `Natural candid headshot photograph of a ${subjectFor(subject)}, ` +
       "the same exact person as in the reference image.",
     "Tight portrait crop from collarbones up, looking slightly off-camera.",
     "Relaxed genuine soft smile, eyes warm and engaged.",
@@ -32,9 +43,9 @@ export function buildHeadshotPrompt(input: PersonaInput): string {
   ].join(" ");
 }
 
-export function buildFullBodyPrompt(input: PersonaInput): string {
+export function buildFullBodyPrompt(subject: PortraitSubject): string {
   return [
-    `Natural candid full-body photograph of a ${subjectFor(input)}, ` +
+    `Natural candid full-body photograph of a ${subjectFor(subject)}, ` +
       "the same exact person as in the reference image.",
     "Standing in a relaxed natural pose, full figure visible head to toe, " +
       "weight on one leg, hands at ease.",

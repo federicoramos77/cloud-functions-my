@@ -16,7 +16,7 @@ import {
   deletePersonaDerivedAssets,
   downloadPersonaReferenceAsDataURI,
 } from "./personaReference.js";
-import {PersonaDoc, PersonaInput, RegeneratePersonaImagesResponse} from "./types.js";
+import {PersonaDoc, RegeneratePersonaImagesResponse} from "./types.js";
 
 const REPLICATE_API_TOKEN = defineSecret("REPLICATE_API_TOKEN");
 
@@ -82,21 +82,17 @@ export const regeneratePersonaImages = onCall(
       // cleanup before saving so its failure surfaces, not silently dropped.
       const cleanupPromise = deletePersonaDerivedAssets(uid);
 
-      // Cast to PersonaInput — the doc was written from spread(input) at
-      // onboarding and contains all PersonaInput fields; userTimezone is
-      // optional in the doc type but present in practice.
-      const personaAsInput = persona as unknown as PersonaInput;
       logger.info("regeneratePersonaImages: generating headshot + full body", {uid});
       const [headshotBytes, fullBodyBytes] = await Promise.all([
         runReplicateImage(replicate, {
-          prompt: buildHeadshotPrompt(personaAsInput),
+          prompt: buildHeadshotPrompt(persona),
           aspectRatio: "1:1",
           quality: "medium",
           inputImages: [referenceInputURI],
           uid,
         }),
         runReplicateImage(replicate, {
-          prompt: buildFullBodyPrompt(personaAsInput),
+          prompt: buildFullBodyPrompt(persona),
           aspectRatio: "2:3",
           quality: "medium",
           inputImages: [referenceInputURI],
