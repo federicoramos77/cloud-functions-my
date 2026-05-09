@@ -4,7 +4,7 @@ import * as logger from "firebase-functions/logger";
 import {randomUUID} from "node:crypto";
 import {FieldValue, getFirestore} from "firebase-admin/firestore";
 import OpenAI from "openai";
-import {buildSystemPrompt} from "./buildSystemPrompt.js";
+import {buildSystemPrompt, PersonaContextBlock} from "./buildSystemPrompt.js";
 import {
   ChatBubble,
   ChatHistoryItem,
@@ -20,6 +20,7 @@ import {
   Gender,
   GENDERS,
   PersonaBackstory,
+  PersonaDoc,
   Relationship,
   RELATIONSHIPS,
   TextingFrequency,
@@ -27,6 +28,7 @@ import {
   TEXTING_FREQUENCIES,
   TEXTING_STYLES,
 } from "../persona/types.js";
+import {resolvePersonaTimezone} from "../persona/resolveTimezone.js";
 import {extractPhotoIntent} from "./photoPrompt.js";
 const OPENAI_API_KEY = defineSecret("OPENAI_API_KEY");
 const OPENAI_MODEL = "gpt-5.4";
@@ -135,16 +137,25 @@ function validate(raw: unknown): ChatRequest {
     .filter((m) => m.length > 0)
     .slice(0, MAX_PERSONA_SELF_FACTS);
 
-  // Minimal pass-through for the new context fields. Strict validation
-  // (regex / length) lands in Task 10; we only need the shape now so the
-  // ChatRequest type is satisfied.
   const userTimezone = String(data.userTimezone ?? "").trim();
+  if (userTimezone.length === 0 || userTimezone.length > 80) {
+    throw new HttpsError("invalid-argument", "userTimezone is required.");
+  }
+
   const userNowISO = String(data.userNowISO ?? "").trim();
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/.test(userNowISO)) {
+    throw new HttpsError("invalid-argument", "userNowISO must be ISO 8601 with offset.");
+  }
+
   const lastMessageRaw = data.lastMessageISO;
-  const lastMessageISO =
-    typeof lastMessageRaw === "string" && lastMessageRaw.trim().length > 0 ?
-      lastMessageRaw.trim() :
-      undefined;
+  let lastMessageISO: string | undefined;
+  if (typeof lastMessageRaw === "string" && lastMessageRaw.trim().length > 0) {
+    const trimmed = lastMessageRaw.trim();
+    if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/.test(trimmed)) {
+      throw new HttpsError("invalid-argument", "lastMessageISO must be ISO 8601 with offset when set.");
+    }
+    lastMessageISO = trimmed;
+  }
 
   return {
     userMessageId,
@@ -184,11 +195,46 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
     }
 
     const input = validate(request.data);
+
+    // Look up the persona's timezone. Personas created before this field
+    // landed don't have one — resolve from currentCity using the user's
+    // timezone as fallback and write back fire-and-forget.
+    const docRef = getFirestore().doc(`users/${uid}/persona/main`);
+    const personaSnap = await docRef.get();
+    const personaDoc = personaSnap.data() as PersonaDoc | undefined;
+    let personaTimezone = personaDoc?.timezone;
+    if (!personaTimezone) {
+      const currentCity = personaDoc?.backstory?.currentCity ?? "";
+      personaTimezone = resolvePersonaTimezone(currentCity, input.userTimezone);
+      docRef
+        .update({timezone: personaTimezone})
+        .catch((err) => {
+          logger.warn("chat: failed to backfill persona timezone", {uid, err: String(err)});
+        });
+    }
+
+    const minutesSinceLastMessage = input.lastMessageISO ?
+      Math.max(
+        0,
+        Math.floor(
+          (new Date(input.userNowISO).getTime() - new Date(input.lastMessageISO).getTime()) / 60000
+        )
+      ) :
+      undefined;
+
+    const contextBlock: PersonaContextBlock = {
+      personaTimezone,
+      userTimezone: input.userTimezone,
+      nowISO: input.userNowISO,
+      minutesSinceLastMessage,
+    };
+
     const systemPrompt = buildSystemPrompt(
       input.persona,
       input.memories,
       input.personaSelfFacts,
-      input.history.length
+      input.history.length,
+      contextBlock
     );
 
     logger.info("chat: starting", {
