@@ -1,7 +1,7 @@
 import {onCall, HttpsError} from "firebase-functions/v2/https";
 import {defineSecret} from "firebase-functions/params";
 import * as logger from "firebase-functions/logger";
-import {getFirestore} from "firebase-admin/firestore";
+import {FieldValue, getFirestore} from "firebase-admin/firestore";
 import OpenAI from "openai";
 import Replicate from "replicate";
 import {GenerateChatPhotoResponse, PersonaContext} from "./types.js";
@@ -97,6 +97,11 @@ export const generateChatPhoto = onCall<unknown, Promise<GenerateChatPhotoRespon
       throw new HttpsError("invalid-argument", "scene is required.");
     }
 
+    const intentId = String(data.intentId ?? "").trim();
+    if (!intentId || intentId.length > 80) {
+      throw new HttpsError("invalid-argument", "intentId is required (≤80 chars).");
+    }
+
     const personaRaw = data.persona;
     if (personaRaw === null || typeof personaRaw !== "object") {
       throw new HttpsError("invalid-argument", "persona is required.");
@@ -109,6 +114,31 @@ export const generateChatPhoto = onCall<unknown, Promise<GenerateChatPhotoRespon
       gender: p.gender as Gender,
       age: typeof p.age === "number" && Number.isInteger(p.age) ? p.age : undefined,
     } as PersonaContext;
+
+    const DAILY_IMAGE_CAP = 5;
+    const DEDUP_RING_SIZE = 20;
+    const today = new Date().toISOString().slice(0, 10);
+    const usageRef = getFirestore().doc(`users/${uid}/usage/main`);
+    const usageSnap = await usageRef.get();
+    const usageData = (usageSnap.data() ?? {}) as {
+      dailyImages?: Record<string, number>;
+      recentImageIntents?: string[];
+    };
+    const imagesToday = usageData.dailyImages?.[today] ?? 0;
+    const recent = usageData.recentImageIntents ?? [];
+
+    if (recent.includes(intentId)) {
+      logger.info("generateChatPhoto: dedup hit (already-served intent)", {uid, intentId});
+      // Indicate "already done" without rerunning Replicate. Client decides
+      // what to do; current chat streamer will just yield .photoFailed which
+      // the user never sees as an error (the placeholder is suppressed).
+      return {ok: false, errorCode: "duplicate_intent"};
+    }
+
+    if (imagesToday >= DAILY_IMAGE_CAP) {
+      logger.warn("generateChatPhoto: daily image cap hit", {uid, imagesToday});
+      return {ok: false, errorCode: "daily_image_limit"};
+    }
 
     try {
       const personaSnap = await getFirestore()
@@ -132,6 +162,20 @@ export const generateChatPhoto = onCall<unknown, Promise<GenerateChatPhotoRespon
         uid,
       });
       logger.info("generateChatPhoto: complete", {uid, sceneLen: scene.length});
+      try {
+        const newRing = [intentId, ...recent].slice(0, DEDUP_RING_SIZE);
+        await Promise.all([
+          usageRef.set({
+            [`dailyImages.${today}`]: FieldValue.increment(1),
+            recentImageIntents: newRing,
+          }, {merge: true}),
+          getFirestore().doc(`users/${uid}`).set({
+            lastInteractionAt: FieldValue.serverTimestamp(),
+          }, {merge: true}),
+        ]);
+      } catch (err) {
+        logger.warn("generateChatPhoto: usage update failed", {uid, err: String(err)});
+      }
       return {
         ok: true,
         base64Image: bytes.toString("base64"),
