@@ -14,3 +14,4 @@ export {setUserTimeZone} from "./proactive/setUserTimeZone.js";
 export {proactiveMessage} from "./proactive/proactiveMessage.js";
 export {tickProactiveLifeClock} from "./proactive/tickProactiveLifeClock.js";
 export {recordEntitlement} from "./billing/recordEntitlement.js";
+export {pruneStaleUsers} from "./cleanup/pruneStaleUsers.js";
