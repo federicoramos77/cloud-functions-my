@@ -29,7 +29,7 @@ import {
   TEXTING_STYLES,
 } from "../persona/types.js";
 import {resolvePersonaTimezone} from "../persona/resolveTimezone.js";
-import {extractPhotoIntent} from "./photoPrompt.js";
+import {extractPhotoIntent, PhotoFraming} from "./photoPrompt.js";
 const OPENAI_API_KEY = defineSecret("OPENAI_API_KEY");
 const OPENAI_MODEL = "gpt-5.4";
 // Cap the rolling history we feed the model — older context gets truncated
@@ -315,7 +315,7 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
       .filter((text) => text.length > 0)
       .map((text) => ({id: randomUUID(), text}));
 
-    const photoScene = sanitizePhotoScene(parsed.photoScene);
+    const {scene: photoScene, framing: _framing} = sanitizePhotoScene(parsed.photoScene);
 
     if (bubbles.length === 0 && !photoScene) {
       return emptyError("empty_reply", "Got an empty reply from the model.");
@@ -439,14 +439,20 @@ function clamp01(n: number): number {
   return Math.max(0, Math.min(1, n));
 }
 
-function sanitizePhotoScene(scene: string | null): string | null {
-  if (!scene) return null;
+function sanitizePhotoScene(
+  scene: string | null
+): {scene: string | null; framing: PhotoFraming} {
+  if (!scene) return {scene: null, framing: "selfie"};
   // Defensive: if the model fills both `photoIntent.scene` and inlines a
   // `[photo: ...]` marker in a bubble, we still want to honor the intent.
   // Run the same extractor logic on the scene field in case the model
-  // wrapped it with the marker syntax.
+  // wrapped it with the marker syntax — that also surfaces the explicit
+  // framing tag if present.
   const extracted = extractPhotoIntent(scene);
-  return extracted.scene ?? scene.trim();
+  return {
+    scene: extracted.scene ?? scene.trim(),
+    framing: extracted.framing,
+  };
 }
 
 const STRUCTURED_OUTPUT_DIRECTIVE = [

@@ -30,9 +30,15 @@ export function buildChatPhotoPrompt(
     `${persona.age} year old ${GENDER_SUBJECT[persona.gender] ?? "person"}` :
     GENDER_SUBJECT[persona.gender] ?? "person";
   return [
-    `A photorealistic smartphone snapshot of a ${subject}, the same exact ` +
-      "person as in the reference image, captured on their own phone moments " +
-      "ago and texted to a friend.",
+    `A casual, mundane phone snapshot of a ${subject} (the same exact ` +
+      "person as in the reference image). Photo-dump quality, not content. " +
+      "They grabbed their phone, took the shot in two seconds, and texted " +
+      "it to a friend without thinking about how it looks.",
+    "",
+    "VIBE REFERENCE: BeReal, iMessage thread between friends, Snapchat " +
+      "memory, casual photo dump. NOT: Instagram grid, dating-app primary, " +
+      "magazine editorial, fashion lookbook, influencer post, Apple iPhone " +
+      "marketing photo.",
     "",
     `Scene: ${scene}.`,
     "",
@@ -84,13 +90,13 @@ export function buildChatPhotoPrompt(
       "and imperfections precisely.",
     "",
     "=== CAMERA AND LENS ===",
-    "- Small smartphone sensor look. Subtle digital grain in shadows, slight " +
-      "on-device JPEG oversharpening, mild chromatic aberration on " +
-      "high-contrast edges. NOT clean medium-format file output.",
-    "- Lens: roughly 24-28mm equivalent (front camera) or 24mm equivalent " +
-      "(rear). NEVER 85mm portrait-lens compression. NEVER cinematic " +
-      "anamorphic.",
-    "- Mild barrel distortion at the frame edges, especially on selfies.",
+    "- Auto-everything, two-second capture. Looks like 80% of someone's " +
+      "camera roll, not the 1% that gets posted.",
+    "- Wide-ish phone lens (24-28mm equivalent). Mild barrel distortion " +
+      "at the frame edges, especially on selfies. Slight on-device " +
+      "sharpening, faint digital noise in shadows.",
+    "- Flat, normal phone-camera look. No portrait-lens compression, no " +
+      "cinematic feel, no DSLR vibe.",
     "",
     "=== LIGHTING ===",
     "- Exactly ONE dominant ambient source: window daylight, overcast sky, " +
@@ -132,6 +138,11 @@ export function buildChatPhotoPrompt(
     "- People in the background may be partially visible, slightly out of " +
       "focus, or blurry from movement.",
     "",
+    "=== FAILURE STATE ===",
+    "If the result could plausibly enter a community photography contest, " +
+      "you have FAILED. Target a forgettable photo — the kind a user would " +
+      "swipe past in their iMessage thread without lingering. Aim DOWN.",
+    "",
     "=== HARD EXCLUSIONS ===",
     "- No studio lighting of any kind.",
     "- No magazine-cover composition or symmetry.",
@@ -148,21 +159,35 @@ export function buildChatPhotoPrompt(
   ].join("\n");
 }
 
+type PhotoFraming = "selfie" | "pov";
+
 // Pulls the first `[photo: ...]` marker out of the model's reply. Returns
-// the cleaned text (marker removed, surrounding blank line collapsed) and
-// the extracted scene if present. Multiple markers collapse to the first;
-// extras are silently stripped.
+// the cleaned text (marker removed, surrounding blank line collapsed), the
+// extracted scene if present, and the explicit framing tag. Bare
+// `[photo: ...]` markers default to `selfie` for back-compat. Multiple
+// markers collapse to the first; extras are silently stripped.
 export function extractPhotoIntent(text: string): {
   cleaned: string;
   scene: string | null;
+  framing: PhotoFraming;
 } {
-  const re = /\[photo:\s*([^\]\n]+?)\s*\]/i;
+  const re = /\[photo(?::(selfie|pov))?:\s*([^\]\n]+?)\s*\]/i;
   const match = text.match(re);
-  if (!match) return {cleaned: text, scene: null};
-  const scene = match[1].trim();
+  if (!match) {
+    return {cleaned: text, scene: null, framing: "selfie"};
+  }
+  const framingRaw = (match[1] ?? "selfie").toLowerCase();
+  const framing: PhotoFraming = framingRaw === "pov" ? "pov" : "selfie";
+  const scene = match[2].trim();
   const cleaned = text
-    .replace(/\[photo:\s*[^\]\n]+?\s*\]/gi, "")
+    .replace(/\[photo(?::(?:selfie|pov))?:\s*[^\]\n]+?\s*\]/gi, "")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
-  return {cleaned, scene: scene.length > 0 ? scene : null};
+  return {
+    cleaned,
+    scene: scene.length > 0 ? scene : null,
+    framing,
+  };
 }
+
+export type {PhotoFraming};
