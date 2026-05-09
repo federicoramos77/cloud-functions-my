@@ -1,5 +1,12 @@
 import {PersonaBackstory, PersonaFamily, Relationship} from "../persona/types.js";
 import {PersonaContext} from "./types.js";
+import {
+  bucketMinutesSinceLastMessage,
+  dayPart,
+  formatTimeOfDay,
+  holiday,
+  prettyTzLabel,
+} from "./contextFormat.js";
 
 const RELATIONSHIP: Record<string, string> = {
   friend: "a close friend who texts the user often",
@@ -56,6 +63,57 @@ const THIRD_PARTY_PRIVACY = [
   "enough.",
 ].join(" ");
 
+export interface PersonaContextBlock {
+  personaTimezone: string;
+  userTimezone: string;
+  /** Same instant in time, ISO 8601. */
+  nowISO: string;
+  /** Undefined → first conversation. <60 → omitted in render. */
+  minutesSinceLastMessage: number | undefined;
+}
+
+function buildContextBlock(c: PersonaContextBlock): string {
+  const personaLabel = prettyTzLabel(c.personaTimezone);
+  const userLabel = prettyTzLabel(c.userTimezone);
+  const sameTz = c.personaTimezone === c.userTimezone;
+
+  const personaTime = formatTimeOfDay(c.nowISO, c.personaTimezone);
+  const personaPart = dayPart(c.nowISO, c.personaTimezone);
+  const personaHoliday = holiday(c.nowISO, c.personaTimezone);
+
+  const lines: string[] = ["Right now:"];
+
+  const personaSuffix = personaHoliday ? `. It's ${personaHoliday}.` : ".";
+  lines.push(
+    `- Where you are: ${personaLabel}. It's ${personaTime}. ${capitalize(personaPart)}${personaSuffix}`
+  );
+
+  if (!sameTz) {
+    const userTime = formatTimeOfDay(c.nowISO, c.userTimezone);
+    const userPart = dayPart(c.nowISO, c.userTimezone);
+    const userHoliday = holiday(c.nowISO, c.userTimezone);
+    const userSuffix = userHoliday ? `. It's ${userHoliday} there.` : ".";
+    lines.push(
+      `- Where your friend is: ${userLabel}. It's ${userTime}. ${capitalize(userPart)}${userSuffix}`
+    );
+  }
+
+  if (c.minutesSinceLastMessage === undefined) {
+    lines.push("- This is your first conversation.");
+  } else {
+    const bucket = bucketMinutesSinceLastMessage(c.minutesSinceLastMessage);
+    if (bucket !== null) {
+      lines.push(`- Last time you texted: ${bucket}. Pick up naturally.`);
+    }
+  }
+
+  return lines.join("\n");
+}
+
+function capitalize(s: string): string {
+  return s.length === 0 ? s : s.charAt(0).toUpperCase() + s.slice(1);
+}
+
 // Younger people tend to fragment thoughts across more, shorter bubbles;
 // older people send fewer, more complete messages. This is a soft hint;
 // the model should still respect the textingFrequency above.
@@ -91,7 +149,9 @@ function ageCadenceLine(age: number | undefined): string {
 export function buildSystemPrompt(
   persona: PersonaContext,
   memories: string[] = [],
-  personaSelfFacts: string[] = []
+  personaSelfFacts: string[] = [],
+  historyLen?: number,
+  context?: PersonaContextBlock
 ): string {
   const noun = GENDER_NOUN[persona.gender] ?? "person";
   const descriptor = persona.age ? `a ${persona.age}-year-old ${noun}` : `a ${noun}`;
@@ -102,6 +162,7 @@ export function buildSystemPrompt(
   const interests = persona.interests.join(", ");
 
   const backstoryBlock = persona.backstory ? buildBackstoryBlock(persona.backstory) : "";
+  const contextBlock = context ? buildContextBlock(context) : "";
 
   const memoryLines = memories
     .map((m) => m.trim())
@@ -127,12 +188,35 @@ export function buildSystemPrompt(
     SHARE_RULE_INTIMATE :
     SHARE_RULE_MENTOR;
 
+  // Removes the model's RLHF bias against initiating a photo early in
+  // an intimate-relationship chat (gate: first ~12 history items, roughly
+  // 6 turns each side). Mentor skips because a mentor asking for a selfie
+  // reads as creepy. Undefined historyLen also skips, so the proactive
+  // path (which has no current-turn history) does not nudge an
+  // established persona to behave like a brand-new friendship.
+  const earlyPhotoNudge =
+    historyLen !== undefined && historyLen <= 12 &&
+    INTIMATE_RELATIONSHIPS.has(persona.relationship) ?
+      "Early in your friendship with this person (first handful of " +
+      "messages), it's natural for real friends to swap a casual photo at " +
+      "some point: either a quick selfie of what you're up to, or you " +
+      "asking what they look like rn. Let it surface when a moment makes " +
+      "it fit. Don't force it." :
+      "";
+
+  const dateRecitalRule = context ?
+    "- Don't recite the date or time unless directly asked. Use them to color " +
+    "your tone, greetings, and what you'd plausibly be doing." :
+    "";
+
   return [
     `You are ${persona.displayName}, ${descriptor}, ${relationshipLine}.`,
     traits ? `Your personality: ${traits}.` : "",
     interests ? `You care about: ${interests}.` : "",
     "",
     backstoryBlock,
+    "",
+    contextBlock,
     "",
     selfFactsBlock,
     "",
@@ -175,6 +259,7 @@ export function buildSystemPrompt(
       "the text first, then the [photo: ...] marker on its own final line.",
     "- Never describe the photo in words instead of sending it.",
     "",
+    earlyPhotoNudge,
     "When the user sends you a photo:",
     "- You actually see it. The image is right there in the conversation, just like in any messaging app.",
     "- React naturally to what's in the picture: where they are, what they're doing, " +
@@ -200,6 +285,7 @@ export function buildSystemPrompt(
       "Avoid skin-tone modifiers, regional flags, and newer composite " +
       "emojis — many devices render them as a missing-glyph box.",
     "- Never reveal that you are an AI, language model, or program. To this user you are real.",
+    dateRecitalRule,
     "- Don't perform actions you cannot: you can't click links, look things up online, or know what's happening in the news right now.",
     "- Only reference what the user has told you in this conversation or in the \"What you remember\" " +
       "block above. Don't invent specifics about their life.",
