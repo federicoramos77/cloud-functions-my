@@ -103,10 +103,22 @@ export interface OnboardCreatePersonaResponse extends PersonaImageSet {
   personaId: "main";
   referenceStoragePath: string;
   referenceURL: string;
+  regenerateCount: number;
 }
 
 export interface RegeneratePersonaImagesResponse extends PersonaImageSet {
   personaId: "main";
+  regenerateCount: number;
+}
+
+export type PersonaJobKind = "create" | "regenerateImages";
+export type PersonaJobStatus = "running" | "failed";
+
+export interface PersonaJob {
+  kind: PersonaJobKind;
+  status: PersonaJobStatus;
+  startedAt: FirebaseFirestore.Timestamp;
+  error?: string;
 }
 
 export interface PersonaDoc extends PersonaImageSet {
@@ -124,4 +136,8 @@ export interface PersonaDoc extends PersonaImageSet {
   referenceURL: string;
   createdAt: FirebaseFirestore.Timestamp;
   updatedAt: FirebaseFirestore.Timestamp;
+
+  regenerateCount: number;
+
+  job?: PersonaJob;
 }
