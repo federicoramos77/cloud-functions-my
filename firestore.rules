@@ -19,6 +19,19 @@ service cloud.firestore {
         allow read: if request.auth != null && request.auth.uid == uid;
         allow write: if false;
       }
+
+      // Entitlement mirror — server writes via recordEntitlement; clients read
+      // their own row to mirror back into the UI if needed.
+      match /premium/{doc} {
+        allow read: if request.auth != null && request.auth.uid == uid;
+        allow write: if false;
+      }
+
+      // Usage counters — server-only writes (chat / generateChatPhoto).
+      match /usage/{doc} {
+        allow read: if request.auth != null && request.auth.uid == uid;
+        allow write: if false;
+      }
     }
 
     match /{document=**} {
