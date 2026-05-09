@@ -315,7 +315,7 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
       .filter((text) => text.length > 0)
       .map((text) => ({id: randomUUID(), text}));
 
-    const {scene: photoScene, framing: _framing} = sanitizePhotoScene(parsed.photoScene);
+    const {scene: photoScene, framing} = sanitizePhotoScene(parsed.photoScene);
 
     if (bubbles.length === 0 && !photoScene) {
       return emptyError("empty_reply", "Got an empty reply from the model.");
@@ -330,7 +330,7 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
     };
 
     if (photoScene) {
-      response.photoIntent = {id: randomUUID(), scene: photoScene};
+      response.photoIntent = {id: randomUUID(), scene: photoScene, framing};
     }
 
     // Signal the proactive scheduler that the user is engaged right now —

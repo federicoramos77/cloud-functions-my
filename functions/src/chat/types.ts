@@ -8,6 +8,7 @@ import {
   TextingFrequency,
   TextingStyle,
 } from "../persona/types.js";
+import {PhotoFraming} from "./photoPrompt.js";
 
 /**
  * Sent by the iOS client. The persona descriptor mirrors the Firestore
@@ -82,6 +83,7 @@ export interface ChatBubble {
 export interface ChatPhotoIntent {
   id: string;
   scene: string;
+  framing: PhotoFraming;
 }
 
 export interface ChatUserFactCandidate {
@@ -118,6 +120,7 @@ export interface ChatResponse {
 export interface GenerateChatPhotoRequest {
   scene: string;
   persona: PersonaContext;
+  framing: PhotoFraming;
 }
 
 export interface GenerateChatPhotoResponse {
