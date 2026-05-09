@@ -40,6 +40,9 @@ export interface PersonaInput {
   textingStyle: TextingStyle;
   textingFrequency: TextingFrequency;
   appearancePrompt: string;
+  /** IANA timezone the iOS client read off the user's device. Used as a
+   *  fallback when `backstory.currentCity` doesn't resolve to a known city. */
+  userTimezone: string;
 }
 
 // Generated once at onboarding so the persona has a coherent past life to
@@ -104,6 +107,7 @@ export interface OnboardCreatePersonaResponse extends PersonaImageSet {
   referenceStoragePath: string;
   referenceURL: string;
   regenerateCount: number;
+  timezone: string;
 }
 
 export interface RegeneratePersonaImagesResponse extends PersonaImageSet {
@@ -138,6 +142,14 @@ export interface PersonaDoc extends PersonaImageSet {
   updatedAt: FirebaseFirestore.Timestamp;
 
   regenerateCount: number;
+
+  /**
+   * IANA timezone resolved from `backstory.currentCity` at onboarding time
+   * (or lazily on first chat for personas created before this field landed).
+   * Used by the chat callable to render the persona's local time in the
+   * system prompt.
+   */
+  timezone?: string;
 
   job?: PersonaJob;
 }

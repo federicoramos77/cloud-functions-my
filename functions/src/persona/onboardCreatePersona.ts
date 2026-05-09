@@ -19,6 +19,7 @@ import {
 import {bytesToDataURI} from "./personaReference.js";
 import {generateBackstory} from "./generateBackstory.js";
 import {sanitizeAppearancePrompt} from "./personaPromptSanitizer.js";
+import {resolvePersonaTimezone} from "./resolveTimezone.js";
 import {mirrorToLifeClock} from "../proactive/lifeClockOps.js";
 import {sendPersonaReadyPush} from "../push/sendPersonaReadyPush.js";
 import {
@@ -88,6 +89,14 @@ function validate(raw: unknown): PersonaInput {
     );
   }
 
+  const userTimezone = String(data.userTimezone ?? "").trim();
+  if (userTimezone.length === 0 || userTimezone.length > 80) {
+    throw new HttpsError(
+      "invalid-argument",
+      "userTimezone must be a non-empty IANA identifier."
+    );
+  }
+
   return {
     displayName,
     relationship: data.relationship as Relationship,
@@ -98,6 +107,7 @@ function validate(raw: unknown): PersonaInput {
     textingStyle: data.textingStyle as TextingStyle,
     textingFrequency: data.textingFrequency as TextingFrequency,
     appearancePrompt: appearance,
+    userTimezone,
   };
 }
 
@@ -259,6 +269,17 @@ async function runOnboard(args: {
   // Surface any cleanup failure before we start saving new files.
   await cleanupPromise;
 
+  const personaTimezone = resolvePersonaTimezone(
+    backstory.currentCity,
+    input.userTimezone
+  );
+  logger.info("onboardCreatePersona: resolved timezone", {
+    uid,
+    currentCity: backstory.currentCity,
+    personaTimezone,
+    fellBackToUserTz: personaTimezone === input.userTimezone,
+  });
+
   const reference = await savePersonaImage({
     uid,
     bytes: referenceBytes,
@@ -302,6 +323,7 @@ async function runOnboard(args: {
   await Promise.all([
     docRef.update({
       backstory,
+      timezone: personaTimezone,
       referenceStoragePath: reference.storagePath,
       referenceURL: reference.signedURL,
       headshotStoragePath: headshot.storagePath,
@@ -336,5 +358,6 @@ async function runOnboard(args: {
     fullBodyURL: fullBody.signedURL,
     fullBodyStoragePath: fullBody.storagePath,
     regenerateCount: 0,
+    timezone: personaTimezone,
   };
 }
