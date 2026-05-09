@@ -217,7 +217,7 @@ export const generateChatPhoto = onCall<unknown, Promise<GenerateChatPhotoRespon
         const newRing = [intentId, ...recent].slice(0, DEDUP_RING_SIZE);
         await Promise.all([
           usageRef.set({
-            [`dailyImages.${today}`]: FieldValue.increment(1),
+            dailyImages: {[today]: FieldValue.increment(1)},
             recentImageIntents: newRing,
           }, {merge: true}),
           getFirestore().doc(`users/${uid}`).set({
