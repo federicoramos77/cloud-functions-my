@@ -38,6 +38,27 @@ const MAX_HISTORY = 40;
 // Cap on inbound persona self-facts. Client also caps locally; server cap
 // is a defensive belt-and-suspenders.
 const MAX_PERSONA_SELF_FACTS = 100;
+const DAILY_MESSAGE_CAP = 200;
+const DAILY_IMAGE_CAP = 5;
+
+function isoToday(): string {
+  return new Date().toISOString().slice(0, 10);
+}
+
+function imageQuotaDirective(usedToday: number, cap: number): string {
+  return [
+    `IMAGE QUOTA: You've sent ${usedToday}/${cap} photos today.`,
+    usedToday >= cap ?
+      "You are AT YOUR DAILY PHOTO CAP. Do NOT emit photoIntent under any " +
+      "circumstance for this turn. If the user asks for a photo or it would " +
+      "be natural to send one, write a casual in-character reason for why " +
+      "you can't right this second (e.g. 'phone's about to die', 'left my " +
+      "camera at home', 'in a meeting can't snap one rn'). Bubbles only, " +
+      "no photoIntent. The cap resets at UTC midnight." :
+      "You can still send photos when it makes sense. Stay tasteful with the " +
+      "scene and don't spam.",
+  ].join(" ");
+}
 
 let openAIClient: OpenAI | undefined;
 function getOpenAI(): OpenAI {
@@ -229,12 +250,31 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
       minutesSinceLastMessage,
     };
 
+    const usageRef = getFirestore().doc(`users/${uid}/usage/main`);
+    const usageSnap = await usageRef.get();
+    const usageData = (usageSnap.data() ?? {}) as {
+      dailyMessages?: Record<string, number>;
+      dailyImages?: Record<string, number>;
+    };
+    const today = isoToday();
+    const messagesToday = usageData.dailyMessages?.[today] ?? 0;
+    const imagesToday = usageData.dailyImages?.[today] ?? 0;
+
+    if (messagesToday >= DAILY_MESSAGE_CAP) {
+      logger.warn("chat: daily message cap hit", {uid, messagesToday});
+      return emptyError(
+        "daily_message_limit",
+        "Your friend is taking a break, try again tomorrow."
+      );
+    }
+
     const systemPrompt = buildSystemPrompt(
       input.persona,
       input.memories,
       input.personaSelfFacts,
       input.history.length,
-      contextBlock
+      contextBlock,
+      imageQuotaDirective(imagesToday, DAILY_IMAGE_CAP)
     );
 
     logger.info("chat: starting", {
@@ -331,6 +371,31 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
 
     if (photoScene) {
       response.photoIntent = {id: randomUUID(), scene: photoScene, framing};
+    }
+
+    // Bump per-day message counter + lifetime total, and stamp
+    // lastInteractionAt for the cleanup cron. createdAt is set once via
+    // a transaction so re-writes don't keep moving it forward.
+    try {
+      await Promise.all([
+        usageRef.set({
+          dailyMessages: {[today]: FieldValue.increment(1)},
+          userMessagesSent: FieldValue.increment(1),
+        }, {merge: true}),
+        getFirestore().runTransaction(async (tx) => {
+          const userRef = getFirestore().doc(`users/${uid}`);
+          const snap = await tx.get(userRef);
+          const writes: Record<string, unknown> = {
+            lastInteractionAt: FieldValue.serverTimestamp(),
+          };
+          if (!snap.exists || snap.get("createdAt") === undefined) {
+            writes.createdAt = FieldValue.serverTimestamp();
+          }
+          tx.set(userRef, writes, {merge: true});
+        }),
+      ]);
+    } catch (err) {
+      logger.warn("chat: usage update failed", {uid, err: String(err)});
     }
 
     // Signal the proactive scheduler that the user is engaged right now —

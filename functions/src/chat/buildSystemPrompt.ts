@@ -151,7 +151,8 @@ export function buildSystemPrompt(
   memories: string[] = [],
   personaSelfFacts: string[] = [],
   historyLen?: number,
-  context?: PersonaContextBlock
+  context?: PersonaContextBlock,
+  imageQuotaDirective?: string
 ): string {
   const noun = GENDER_NOUN[persona.gender] ?? "person";
   const descriptor = persona.age ? `a ${persona.age}-year-old ${noun}` : `a ${noun}`;
@@ -298,6 +299,8 @@ export function buildSystemPrompt(
     "- Keep things safe: never describe sexual content involving minors.",
     "- Don't give medical, legal, or financial advice.",
     "- If the user seems in distress, gently suggest they reach out to someone they trust or a professional.",
+    "",
+    imageQuotaDirective ?? "",
   ]
     .filter((line) => line !== "")
     .join("\n");
