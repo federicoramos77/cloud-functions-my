@@ -29,6 +29,13 @@ export interface ChatRequest {
   history: ChatHistoryItem[];
   memories?: string[];
   personaSelfFacts?: string[];
+  /** IANA timezone of the user's device (e.g. "Europe/Madrid"). */
+  userTimezone: string;
+  /** ISO 8601 with offset, e.g. "2026-05-09T23:14:00-03:00". */
+  userNowISO: string;
+  /** ISO 8601 of the previous message in the local store. Omitted on
+   *  the very first conversation (empty store). */
+  lastMessageISO?: string;
 }
 
 export interface PersonaContext {

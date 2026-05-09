@@ -135,12 +135,26 @@ function validate(raw: unknown): ChatRequest {
     .filter((m) => m.length > 0)
     .slice(0, MAX_PERSONA_SELF_FACTS);
 
+  // Minimal pass-through for the new context fields. Strict validation
+  // (regex / length) lands in Task 10; we only need the shape now so the
+  // ChatRequest type is satisfied.
+  const userTimezone = String(data.userTimezone ?? "").trim();
+  const userNowISO = String(data.userNowISO ?? "").trim();
+  const lastMessageRaw = data.lastMessageISO;
+  const lastMessageISO =
+    typeof lastMessageRaw === "string" && lastMessageRaw.trim().length > 0 ?
+      lastMessageRaw.trim() :
+      undefined;
+
   return {
     userMessageId,
     persona,
     history: history.slice(-MAX_HISTORY),
     memories,
     personaSelfFacts,
+    userTimezone,
+    userNowISO,
+    lastMessageISO,
   };
 }
 
@@ -173,7 +187,8 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
     const systemPrompt = buildSystemPrompt(
       input.persona,
       input.memories,
-      input.personaSelfFacts
+      input.personaSelfFacts,
+      input.history.length
     );
 
     logger.info("chat: starting", {
