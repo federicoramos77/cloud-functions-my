@@ -62,18 +62,12 @@ export interface ChatHistoryItem {
 }
 
 /**
- * Single response returned by the `chat` callable. The client paces the
- * bubbles locally with a typing indicator + per-bubble delay. If the model
- * asked for a photo, `photoIntent` is set and the client follows up with a
- * `generateChatPhoto` call passing the scene back; the indicator stays up
- * during that second round trip so the user knows not to spam more
- * messages.
- *
- * Both candidate arrays come straight off the same chat LLM call (no second
- * extractor round-trip). `userFactCandidates` are user-about-self facts the
- * client persists in MemoryRepository. `selfFactCandidates` are facts the
- * persona invented about itself; client persists in PersonaSelfFactRepository
- * (hidden from the user).
+ * Bubbles, photo intent, and fact candidates all come straight off the same
+ * structured-output LLM call (no second extractor round-trip). Bubbles are
+ * delivered to the client through the response doc at
+ * `users/{uid}/chatResponses/{responseId}`, paced server-side so they keep
+ * arriving even when the app is backgrounded (and a per-bubble FCM push
+ * fires when the user is not foreground).
  */
 export interface ChatBubble {
   id: string;
@@ -106,13 +100,63 @@ export interface ChatSelfFactCandidate {
   importance: number;
 }
 
+/**
+ * Shape returned synchronously from the `chat` callable. The bubbles aren't
+ * inline — clients observe the response doc whose path is reconstructible
+ * from `responseId`. `ok: false` covers fast-path failures (auth, validation
+ * fall-through, daily cap) where no doc was created; `errorCode` /
+ * `errorMessage` carry the user-facing reason.
+ */
 export interface ChatResponse {
   ok: boolean;
-  bubbles: ChatBubble[];
+  responseId?: string;
+  errorCode?: string;
+  errorMessage?: string;
+}
+
+/**
+ * Status of a per-turn response doc at
+ * `users/{uid}/chatResponses/{responseId}`.
+ *
+ * generating: function received the request, doc created, LLM call in flight.
+ * delivering: bubbles are being written to the doc with realistic delays.
+ * done: all bubbles + photoIntent + fact candidates committed; client deletes.
+ * error: generation/delivery failed mid-flight; `errorMessage` is set.
+ */
+export type ChatResponseStatus =
+  | "generating"
+  | "delivering"
+  | "done"
+  | "error";
+
+/**
+ * Single bubble as it lives inside the response doc. `sequence` is the
+ * 0-based index in the model's output; clients render bubbles in this order
+ * even if Firestore snapshots arrive out of order. `deliveredAtMs` is the
+ * server's `Date.now()` when the bubble was appended (we can't use
+ * `serverTimestamp()` inside an array element).
+ */
+export interface ChatResponseDocBubble {
+  id: string;
+  text: string;
+  sequence: number;
+  deliveredAtMs: number;
+}
+
+/**
+ * Wire shape of `users/{uid}/chatResponses/{responseId}`. Created by the
+ * `chat` callable, populated bubble-by-bubble, marked `done`, and deleted
+ * by the iOS client once all bubbles have been persisted to SwiftData.
+ * `expiresAt` is a TTL backstop for force-kill / network-drop cases.
+ */
+export interface ChatResponseDoc {
+  responseId: string;
+  userMessageId: string;
+  status: ChatResponseStatus;
+  bubbles: ChatResponseDocBubble[];
   photoIntent?: ChatPhotoIntent;
   userFactCandidates: ChatUserFactCandidate[];
   selfFactCandidates: ChatSelfFactCandidate[];
-  responseId: string;
   errorCode?: string;
   errorMessage?: string;
 }

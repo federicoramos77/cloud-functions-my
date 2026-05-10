@@ -2,7 +2,7 @@ import {onCall, HttpsError} from "firebase-functions/v2/https";
 import {defineSecret} from "firebase-functions/params";
 import * as logger from "firebase-functions/logger";
 import {randomUUID} from "node:crypto";
-import {FieldValue, getFirestore} from "firebase-admin/firestore";
+import {FieldValue, Timestamp, getFirestore} from "firebase-admin/firestore";
 import OpenAI from "openai";
 import {buildSystemPrompt, PersonaContextBlock} from "./buildSystemPrompt.js";
 import {
@@ -10,6 +10,7 @@ import {
   ChatHistoryItem,
   ChatRequest,
   ChatResponse,
+  ChatResponseDocBubble,
   ChatSelfFactCandidate,
   ChatUserFactCandidate,
   PersonaContext,
@@ -31,6 +32,7 @@ import {
 import {resolvePersonaTimezone} from "../persona/resolveTimezone.js";
 import {extractPhotoIntent, PhotoFraming} from "./photoPrompt.js";
 import {DAILY_IMAGE_CAP, DAILY_MESSAGE_CAP, isoToday} from "./usage.js";
+import {readFcmToken, sendChatBubblePush} from "../push/sendChatBubblePush.js";
 const OPENAI_API_KEY = defineSecret("OPENAI_API_KEY");
 const OPENAI_MODEL = "gpt-5.4";
 // Cap the rolling history we feed the model — older context gets truncated
@@ -39,6 +41,16 @@ const MAX_HISTORY = 40;
 // Cap on inbound persona self-facts. Client also caps locally; server cap
 // is a defensive belt-and-suspenders.
 const MAX_PERSONA_SELF_FACTS = 100;
+// Backstop TTL for the response doc. The iOS client deletes the doc as soon
+// as `status: "done"` is observed and bubbles are persisted to SwiftData,
+// but a force-kill or network drop mid-delivery would leave the doc
+// orphaned. Firestore TTL on `expiresAt` cleans those up.
+const RESPONSE_DOC_TTL_MS = 60 * 60 * 1000;
+// Presence freshness window: we treat the user as "in foreground" only if
+// their iOS app updated the presence doc within this window. Anything
+// staler is treated as backgrounded so a force-killed install doesn't
+// silently swallow notifications.
+const PRESENCE_FRESH_WINDOW_MS = 10_000;
 
 function imageQuotaDirective(usedToday: number, cap: number): string {
   return [
@@ -185,23 +197,14 @@ function validate(raw: unknown): ChatRequest {
   };
 }
 
-function emptyError(code: string, message: string): ChatResponse {
-  return {
-    ok: false,
-    bubbles: [],
-    userFactCandidates: [],
-    selfFactCandidates: [],
-    responseId: "",
-    errorCode: code,
-    errorMessage: message,
-  };
-}
-
 export const chat = onCall<unknown, Promise<ChatResponse>>(
   {
     region: "us-central1",
     secrets: [OPENAI_API_KEY],
-    timeoutSeconds: 120,
+    // Server now paces bubbles end-to-end — base case ~5s LLM + up to 4×8s
+    // bubble delays + push round-trips. 600s mirrors the persona-image
+    // callable budget and gives generous headroom for cold starts.
+    timeoutSeconds: 600,
     memory: "512MiB",
   },
   async (request) => {
@@ -259,11 +262,30 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
 
     if (messagesToday >= DAILY_MESSAGE_CAP) {
       logger.warn("chat: daily message cap hit", {uid, messagesToday});
-      return emptyError(
-        "daily_message_limit",
-        "Your friend is taking a break, try again tomorrow."
-      );
+      // Don't create a response doc — the client surfaces the error from
+      // the callable itself, no need for a Firestore round-trip.
+      return {
+        ok: false,
+        errorCode: "daily_message_limit",
+        errorMessage: "Your friend is taking a break, try again tomorrow.",
+      };
     }
+
+    // Allocate the response doc up-front so the iOS listener can attach
+    // the moment the kickoff returns. `bubbles` is empty until the LLM
+    // finishes and the pacing loop starts writing to it.
+    const responseId = randomUUID();
+    const responseRef = getFirestore().doc(`users/${uid}/chatResponses/${responseId}`);
+    await responseRef.set({
+      responseId,
+      userMessageId: input.userMessageId,
+      status: "generating",
+      bubbles: [],
+      userFactCandidates: [],
+      selfFactCandidates: [],
+      createdAt: FieldValue.serverTimestamp(),
+      expiresAt: Timestamp.fromMillis(Date.now() + RESPONSE_DOC_TTL_MS),
+    });
 
     const systemPrompt = buildSystemPrompt(
       input.persona,
@@ -277,6 +299,7 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
     logger.info("chat: starting", {
       uid,
       userMessageId: input.userMessageId,
+      responseId,
       historyLen: input.history.length,
       personaName: input.persona.displayName,
       memoriesLen: input.memories?.length ?? 0,
@@ -340,11 +363,21 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
       parsed = parseStructuredOutput(raw, uid);
     } catch (err) {
       logger.error("chat: OpenAI call failed", err);
-      return emptyError("model_error", "Couldn't generate a reply. Try again.");
+      await markResponseError(
+        responseRef,
+        "model_error",
+        "Couldn't generate a reply. Try again."
+      );
+      return {ok: true, responseId};
     }
 
     if (!parsed) {
-      return emptyError("model_error", "Couldn't parse the reply. Try again.");
+      await markResponseError(
+        responseRef,
+        "model_error",
+        "Couldn't parse the reply. Try again."
+      );
+      return {ok: true, responseId};
     }
 
     const bubbles: ChatBubble[] = parsed.bubbles
@@ -355,20 +388,83 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
     const {scene: photoScene, framing} = sanitizePhotoScene(parsed.photoScene);
 
     if (bubbles.length === 0 && !photoScene) {
-      return emptyError("empty_reply", "Got an empty reply from the model.");
+      await markResponseError(
+        responseRef,
+        "empty_reply",
+        "Got an empty reply from the model."
+      );
+      return {ok: true, responseId};
     }
 
-    const response: ChatResponse = {
-      ok: true,
-      bubbles,
+    // Switch to delivery: the listener can render bubbles as they're
+    // appended without misinterpreting an empty array as "still thinking".
+    await responseRef.update({status: "delivering"});
+
+    // Keep the local mirror so each Firestore write replaces `bubbles`
+    // wholesale — `arrayUnion` of structurally-identical objects can dedup
+    // surprisingly, and a partial array is what the listener's diff
+    // expects anyway.
+    const deliveredBubbles: ChatResponseDocBubble[] = [];
+    const personaName = personaDoc?.displayName ?? input.persona.displayName;
+    // Fetched once per turn — the token doesn't change mid-delivery, so a
+    // per-bubble re-read would just burn Firestore reads.
+    const fcmToken = await readFcmToken(uid);
+
+    for (let i = 0; i < bubbles.length; i++) {
+      const bubble = bubbles[i];
+      const delayMs = typingDelayMs(bubble.text.length);
+      await sleep(delayMs);
+
+      const docBubble: ChatResponseDocBubble = {
+        id: bubble.id,
+        text: bubble.text,
+        sequence: i,
+        deliveredAtMs: Date.now(),
+      };
+      deliveredBubbles.push(docBubble);
+      // The last bubble's bubbles[] write is folded into the final
+      // status:"done" update below — saves one Firestore round-trip per
+      // turn at the cost of having the listener see the last bubble and
+      // the done state in the same snapshot (which is fine; the iOS
+      // listener emits bubbles before honoring done).
+      const isLastBubble = i === bubbles.length - 1;
+      if (!isLastBubble) {
+        await responseRef.update({bubbles: deliveredBubbles});
+      }
+
+      // Send a push only when the user is *not* foreground. Foreground
+      // bubbles render directly from the listener; doubling them up with a
+      // banner would feel wrong.
+      if (fcmToken) {
+        const presenceFresh = await isPresenceForeground(uid);
+        if (!presenceFresh) {
+          await sendChatBubblePush(uid, fcmToken, {
+            responseId,
+            bubbleId: bubble.id,
+            title: personaName,
+            text: bubble.text,
+          });
+        }
+      }
+    }
+
+    // Final write — bubbles + facts + optional photo intent + done. The
+    // client observes `done`, persists everything to SwiftData, then
+    // deletes the doc.
+    const finalUpdate: Record<string, unknown> = {
+      status: "done",
+      bubbles: deliveredBubbles,
       userFactCandidates: parsed.userFactCandidates,
       selfFactCandidates: parsed.selfFactCandidates,
-      responseId: openAIResponseId || `local-${randomUUID().slice(0, 8)}`,
     };
-
     if (photoScene) {
-      response.photoIntent = {id: randomUUID(), scene: photoScene, framing};
+      finalUpdate.photoIntent = {
+        id: randomUUID(),
+        scene: photoScene,
+        framing,
+      };
     }
+    await responseRef.update(finalUpdate);
 
     // Bump per-day message counter + lifetime total, stamp lastInteractionAt
     // for the cleanup cron, and reset the proactive scheduler's quiet-row
@@ -405,12 +501,14 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
     logger.info("chat: complete", {
       uid,
       openAIResponseId,
+      responseId,
       bubbleCount: bubbles.length,
-      userFactCandidateCount: response.userFactCandidates.length,
-      selfFactCandidateCount: response.selfFactCandidates.length,
-      hasPhotoIntent: !!response.photoIntent,
+      userFactCandidateCount: parsed.userFactCandidates.length,
+      selfFactCandidateCount: parsed.selfFactCandidates.length,
+      hasPhotoIntent: !!photoScene,
     });
-    return response;
+
+    return {ok: true, responseId};
   }
 );
 
@@ -504,6 +602,67 @@ function sanitizePhotoScene(
     scene: extracted.scene ?? scene.trim(),
     framing: extracted.framing,
   };
+}
+
+// Per-bubble pacing. Mirrors the algorithm the iOS client used to apply
+// locally (`ChatPlayback.typingDelay`): linear in bubble length plus
+// jitter, clamped so a one-word bubble still buys ~1.6s of typing
+// indicator and a paragraph never blocks a turn for more than 8s.
+function typingDelayMs(charCount: number): number {
+  const base = 1.2;
+  const perChar = 0.10;
+  const minSec = 1.6;
+  const maxSec = 8.0;
+  const jitterMin = 0.9;
+  const jitterMax = 1.25;
+  const jitter = jitterMin + Math.random() * (jitterMax - jitterMin);
+  const raw = (base + charCount * perChar) * jitter;
+  const clamped = Math.max(minSec, Math.min(maxSec, raw));
+  return clamped * 1000;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// Treat the user as foreground only when the iOS app's most recent
+// presence write is recent. A force-killed install with a stale `true`
+// flag would otherwise silently swallow notifications.
+async function isPresenceForeground(uid: string): Promise<boolean> {
+  try {
+    const snap = await getFirestore()
+      .doc(`users/${uid}/presence/main`)
+      .get();
+    const data = snap.data();
+    if (!data) return false;
+    if (data.inForeground !== true) return false;
+    const updatedAt = data.updatedAt;
+    const updatedAtMs =
+      updatedAt && typeof updatedAt.toMillis === "function" ?
+        (updatedAt as Timestamp).toMillis() :
+        0;
+    return Date.now() - updatedAtMs <= PRESENCE_FRESH_WINDOW_MS;
+  } catch (err) {
+    logger.warn("chat: presence read failed; treating as background", {
+      uid,
+      err: String(err),
+    });
+    return false;
+  }
+}
+
+async function markResponseError(
+  responseRef: FirebaseFirestore.DocumentReference,
+  errorCode: string,
+  errorMessage: string
+): Promise<void> {
+  await responseRef
+    .set({status: "error", errorCode, errorMessage}, {merge: true})
+    .catch((err) => {
+      logger.warn("chat: failed to write error to response doc", {
+        err: String(err),
+      });
+    });
 }
 
 const STRUCTURED_OUTPUT_DIRECTIVE = [
