@@ -10,7 +10,7 @@ const BATCH_LIMIT = 200;
 const DELETE_BATCH_SIZE = 450;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-const pruneDryRunParam = defineString("PRUNE_DRY_RUN", {default: ""});
+const pruneDryRunParam = defineString("PRUNE_DRY_RUN", {default: "0"});
 
 interface UserRecord {
   uid: string;
