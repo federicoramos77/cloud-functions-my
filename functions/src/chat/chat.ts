@@ -30,6 +30,7 @@ import {
 } from "../persona/types.js";
 import {resolvePersonaTimezone} from "../persona/resolveTimezone.js";
 import {extractPhotoIntent, PhotoFraming} from "./photoPrompt.js";
+import {DAILY_IMAGE_CAP, DAILY_MESSAGE_CAP, isoToday} from "./usage.js";
 const OPENAI_API_KEY = defineSecret("OPENAI_API_KEY");
 const OPENAI_MODEL = "gpt-5.4";
 // Cap the rolling history we feed the model — older context gets truncated
@@ -38,12 +39,6 @@ const MAX_HISTORY = 40;
 // Cap on inbound persona self-facts. Client also caps locally; server cap
 // is a defensive belt-and-suspenders.
 const MAX_PERSONA_SELF_FACTS = 100;
-const DAILY_MESSAGE_CAP = 200;
-const DAILY_IMAGE_CAP = 5;
-
-function isoToday(): string {
-  return new Date().toISOString().slice(0, 10);
-}
 
 function imageQuotaDirective(usedToday: number, cap: number): string {
   return [
@@ -221,7 +216,11 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
     // landed don't have one — resolve from currentCity using the user's
     // timezone as fallback and write back fire-and-forget.
     const docRef = getFirestore().doc(`users/${uid}/persona/main`);
-    const personaSnap = await docRef.get();
+    const usageRef = getFirestore().doc(`users/${uid}/usage/main`);
+    const [personaSnap, usageSnap] = await Promise.all([
+      docRef.get(),
+      usageRef.get(),
+    ]);
     const personaDoc = personaSnap.data() as PersonaDoc | undefined;
     let personaTimezone = personaDoc?.timezone;
     if (!personaTimezone) {
@@ -250,8 +249,6 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
       minutesSinceLastMessage,
     };
 
-    const usageRef = getFirestore().doc(`users/${uid}/usage/main`);
-    const usageSnap = await usageRef.get();
     const usageData = (usageSnap.data() ?? {}) as {
       dailyMessages?: Record<string, number>;
       dailyImages?: Record<string, number>;
@@ -373,48 +370,37 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
       response.photoIntent = {id: randomUUID(), scene: photoScene, framing};
     }
 
-    // Bump per-day message counter + lifetime total, and stamp
-    // lastInteractionAt for the cleanup cron. createdAt is set once via
-    // a transaction so re-writes don't keep moving it forward.
-    try {
-      await Promise.all([
-        usageRef.set({
-          dailyMessages: {[today]: FieldValue.increment(1)},
-          userMessagesSent: FieldValue.increment(1),
-        }, {merge: true}),
-        getFirestore().runTransaction(async (tx) => {
-          const userRef = getFirestore().doc(`users/${uid}`);
-          const snap = await tx.get(userRef);
-          const writes: Record<string, unknown> = {
-            lastInteractionAt: FieldValue.serverTimestamp(),
-          };
-          if (!snap.exists || snap.get("createdAt") === undefined) {
-            writes.createdAt = FieldValue.serverTimestamp();
-          }
-          tx.set(userRef, writes, {merge: true});
-        }),
-      ]);
-    } catch (err) {
-      logger.warn("chat: usage update failed", {uid, err: String(err)});
-    }
-
-    // Signal the proactive scheduler that the user is engaged right now —
-    // resets `unansweredFiresInRow` so the persona doesn't keep escalating
-    // restraint, and stamps `lastUserActivityAt` for any future heuristics.
-    // Best-effort: a Firestore failure here must never break a chat turn.
-    try {
-      await getFirestore()
+    // Bump per-day message counter + lifetime total, stamp lastInteractionAt
+    // for the cleanup cron, and reset the proactive scheduler's quiet-row
+    // counter. createdAt is set once via a transaction so re-writes don't
+    // keep moving it forward. Each promise self-reports failures so a single
+    // bad write doesn't suppress the others.
+    await Promise.all([
+      usageRef.set({
+        dailyMessages: {[today]: FieldValue.increment(1)},
+        userMessagesSent: FieldValue.increment(1),
+      }, {merge: true})
+        .catch((err) => logger.warn("chat: usage update failed", {uid, err: String(err)})),
+      getFirestore().runTransaction(async (tx) => {
+        const userRef = getFirestore().doc(`users/${uid}`);
+        const snap = await tx.get(userRef);
+        const writes: Record<string, unknown> = {
+          lastInteractionAt: FieldValue.serverTimestamp(),
+        };
+        if (!snap.exists || snap.get("createdAt") === undefined) {
+          writes.createdAt = FieldValue.serverTimestamp();
+        }
+        tx.set(userRef, writes, {merge: true});
+      })
+        .catch((err) => logger.warn("chat: user touch failed", {uid, err: String(err)})),
+      getFirestore()
         .doc(`users/${uid}/lifeClock/main`)
-        .set(
-          {
-            lastUserActivityAt: FieldValue.serverTimestamp(),
-            unansweredFiresInRow: 0,
-          },
-          {merge: true}
-        );
-    } catch (err) {
-      logger.warn("chat: lifeClock update failed", {uid, err: String(err)});
-    }
+        .set({
+          lastUserActivityAt: FieldValue.serverTimestamp(),
+          unansweredFiresInRow: 0,
+        }, {merge: true})
+        .catch((err) => logger.warn("chat: lifeClock update failed", {uid, err: String(err)})),
+    ]);
 
     logger.info("chat: complete", {
       uid,

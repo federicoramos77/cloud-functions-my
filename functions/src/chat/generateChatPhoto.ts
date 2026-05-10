@@ -18,14 +18,11 @@ import {
 import {downloadPersonaReferenceAsDataURI} from "../persona/personaReference.js";
 import {sanitizeChatScene} from "../persona/personaPromptSanitizer.js";
 import {buildChatPhotoPrompt, buildChatPhotoScenePrompt} from "./photoPrompt.js";
+import {DAILY_IMAGE_CAP, isoToday} from "./usage.js";
 
 const REPLICATE_API_TOKEN = defineSecret("REPLICATE_API_TOKEN");
 const OPENAI_API_KEY = defineSecret("OPENAI_API_KEY");
 
-// Try the chat photo with the persona-supplied scene as-is. If gpt-image-2
-// flags it, ask gpt-5.4-mini to rewrite the scene into a moderation-safe
-// equivalent and try once more. Transient retries already happen inside
-// runReplicateImage.
 // Same as `generateChatPhotoWithSanitizeRetry` but for the POV path —
 // no reference image is attached because the persona's body is not in
 // frame, so there's no identity to lock.
@@ -62,6 +59,10 @@ async function generateChatScenePhotoWithSanitizeRetry(args: {
   }
 }
 
+// Try the chat photo with the persona-supplied scene as-is. If gpt-image-2
+// flags it, ask gpt-5.4-mini to rewrite the scene into a moderation-safe
+// equivalent and try once more. Transient retries already happen inside
+// runReplicateImage.
 async function generateChatPhotoWithSanitizeRetry(args: {
   replicate: Replicate;
   openai: OpenAI;
@@ -154,9 +155,8 @@ export const generateChatPhoto = onCall<unknown, Promise<GenerateChatPhotoRespon
     const framingRaw = String(data.framing ?? "selfie").trim().toLowerCase();
     const framing: "selfie" | "pov" = framingRaw === "pov" ? "pov" : "selfie";
 
-    const DAILY_IMAGE_CAP = 5;
     const DEDUP_RING_SIZE = 20;
-    const today = new Date().toISOString().slice(0, 10);
+    const today = isoToday();
     const usageRef = getFirestore().doc(`users/${uid}/usage/main`);
     const usageSnap = await usageRef.get();
     const usageData = (usageSnap.data() ?? {}) as {
