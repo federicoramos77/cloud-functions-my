@@ -271,10 +271,12 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
       };
     }
 
-    // Allocate the response doc up-front so the iOS listener can attach
-    // the moment the kickoff returns. `bubbles` is empty until the LLM
-    // finishes and the pacing loop starts writing to it.
-    const responseId = randomUUID();
+    // The doc key is the client-supplied userMessageId. iOS attaches its
+    // snapshot listener on this path BEFORE invoking the callable, so each
+    // per-bubble update fires the listener in real time instead of all at
+    // once when the callable returns. Both sides agree on the key without
+    // a kickoff round-trip.
+    const responseId = input.userMessageId;
     const responseRef = getFirestore().doc(`users/${uid}/chatResponses/${responseId}`);
     await responseRef.set({
       responseId,
