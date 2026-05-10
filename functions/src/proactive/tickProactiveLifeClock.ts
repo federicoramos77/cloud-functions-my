@@ -1,5 +1,5 @@
 import {onSchedule} from "firebase-functions/v2/scheduler";
-import {getFirestore, Timestamp} from "firebase-admin/firestore";
+import {getFirestore, Timestamp, FieldValue} from "firebase-admin/firestore";
 import {getMessaging} from "firebase-admin/messaging";
 import * as logger from "firebase-functions/logger";
 import {randomUUID} from "node:crypto";
@@ -13,6 +13,19 @@ import {
 } from "./lifeClockOps.js";
 
 const PING_TTL_MIN = 60;
+// FCM error codes that mean "this stored token will never deliver." Anything
+// else (server-unavailable, internal-error, quota) gets retried on the next
+// tick. `mismatched-credential` covers tokens minted against a different
+// Firebase project, which Google's API gateway returns as a 401 with the
+// generic "missing OAuth credential" wording — see
+// firebase-admin's `MessagingClientErrorCode`.
+const TERMINAL_TOKEN_ERRORS = new Set([
+  "messaging/registration-token-not-registered",
+  "messaging/invalid-argument",
+  "messaging/invalid-registration-token",
+  "messaging/mismatched-credential",
+  "messaging/sender-id-mismatch",
+]);
 // Bounded fan-out per cron run. Big enough that latency for thousands of
 // due users stays well inside the 540s timeout; small enough that we don't
 // flood Firestore with thousands of parallel writes.
@@ -139,7 +152,25 @@ async function evaluateLifeClockDoc(
       },
     });
   } catch (err) {
-    logger.warn("tickProactiveLifeClock: FCM send failed", {uid, err: String(err)});
+    const errCode = (err as {code?: string})?.code ?? "unknown";
+    logger.warn("tickProactiveLifeClock: FCM send failed", {uid, errCode, err: String(err)});
+
+    // Terminal token errors — the stored fcmToken will never recover. Clear
+    // it so subsequent ticks skip this user (the `!lc.fcmToken` guard above)
+    // until the iOS app re-registers via `registerFcmToken`. Without this,
+    // each broken UID burns three Firestore writes per cron run forever.
+    if (TERMINAL_TOKEN_ERRORS.has(errCode)) {
+      await Promise.all([
+        doc.ref.update({fcmToken: FieldValue.delete()}),
+        db.doc(`users/${uid}/fcmTokens/main`).delete(),
+      ]).catch((cleanupErr) => {
+        logger.warn("tickProactiveLifeClock: token cleanup failed", {
+          uid,
+          cleanupErr: String(cleanupErr),
+        });
+      });
+    }
+
     await pingRef.update({status: "expired"}).catch(() => undefined);
     await slideForward();
     return {fired: false};
