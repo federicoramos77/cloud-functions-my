@@ -318,8 +318,6 @@ async function runOnboard(args: {
   ]);
 
   const now = FieldValue.serverTimestamp();
-  // Final write replaces `job` with a delete sentinel and fills in all
-  // generated fields. lifeClock seed runs in parallel — independent write.
   await Promise.all([
     docRef.update({
       backstory,
@@ -335,6 +333,17 @@ async function runOnboard(args: {
       job: FieldValue.delete(),
     }),
     mirrorToLifeClock(uid, {textingFrequency: input.textingFrequency}),
+    // users/{uid} survives deleteUserData — increment here for lifetime
+    // abuse / cost tracking across explicit data wipes.
+    getFirestore()
+      .doc(`users/${uid}`)
+      .set(
+        {
+          personasCreated: FieldValue.increment(1),
+          lastPersonaCreatedAt: now,
+        },
+        {merge: true}
+      ),
   ]);
 
   logger.info("onboardCreatePersona: complete", {

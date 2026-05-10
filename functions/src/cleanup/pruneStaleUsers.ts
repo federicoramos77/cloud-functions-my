@@ -2,12 +2,11 @@ import {onSchedule} from "firebase-functions/v2/scheduler";
 import * as logger from "firebase-functions/logger";
 import {defineString} from "firebase-functions/params";
 import {getFirestore, Timestamp} from "firebase-admin/firestore";
-import {getStorage} from "firebase-admin/storage";
+import {deleteUserScopedAssets} from "./deleteUserScopedAssets.js";
 
 const STALE_DAYS = 30;
 const MIN_ACCOUNT_AGE_DAYS = 7;
 const BATCH_LIMIT = 200;
-const DELETE_BATCH_SIZE = 450;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 const pruneDryRunParam = defineString("PRUNE_DRY_RUN", {default: "0"});
@@ -39,14 +38,10 @@ async function isPremiumActive(uid: string): Promise<boolean> {
 }
 
 async function pruneOne(uid: string, dryRun: boolean): Promise<void> {
-  const db = getFirestore();
-  const userRef = db.doc(`users/${uid}`);
-
-  // Discover subcollections — list defensively in case a future feature adds
-  // one without updating this list.
-  const subcollections = await userRef.listCollections();
-
   if (dryRun) {
+    const subcollections = await getFirestore()
+      .doc(`users/${uid}`)
+      .listCollections();
     logger.info("pruneStaleUsers DRY-RUN: would prune", {
       uid,
       subcollections: subcollections.map((c) => c.id),
@@ -54,37 +49,8 @@ async function pruneOne(uid: string, dryRun: boolean): Promise<void> {
     return;
   }
 
-  // Storage tree first — if the doc disappears mid-prune, the user can't
-  // re-derive a Storage path to clean up.
-  const bucket = getStorage().bucket();
-  await bucket.deleteFiles({prefix: `personas/${uid}/`}).catch((err) => {
-    logger.warn("pruneStaleUsers: storage delete failed", {uid, err: String(err)});
-  });
-
-  // Subcollections. A Firestore batch is hard-capped at 500 ops, so chunk
-  // listDocuments() output to avoid silently leaving subcollections behind
-  // when one ever grows past the cap.
-  for (const coll of subcollections) {
-    const docs = await coll.listDocuments();
-    if (docs.length === 0) continue;
-    for (let i = 0; i < docs.length; i += DELETE_BATCH_SIZE) {
-      const slice = docs.slice(i, i + DELETE_BATCH_SIZE);
-      const batch = db.batch();
-      for (const d of slice) batch.delete(d);
-      await batch.commit().catch((err) => {
-        logger.warn("pruneStaleUsers: subcollection delete failed", {
-          uid,
-          coll: coll.id,
-          err: String(err),
-        });
-      });
-    }
-  }
-
-  await userRef.delete().catch((err) => {
-    logger.warn("pruneStaleUsers: user doc delete failed", {uid, err: String(err)});
-  });
-
+  // Cron does a full wipe — no entitlement to preserve, drop the user doc too.
+  await deleteUserScopedAssets(uid, {deleteUserDoc: true});
   logger.info("pruneStaleUsers: pruned", {uid});
 }
 
