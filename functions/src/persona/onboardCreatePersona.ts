@@ -2,7 +2,6 @@ import {onCall, HttpsError} from "firebase-functions/v2/https";
 import {defineSecret} from "firebase-functions/params";
 import * as logger from "firebase-functions/logger";
 import {getFirestore, FieldValue} from "firebase-admin/firestore";
-import {getStorage} from "firebase-admin/storage";
 import OpenAI from "openai";
 import {buildReferencePrompt} from "./referencePrompt.js";
 import {
@@ -22,6 +21,7 @@ import {sanitizeAppearancePrompt} from "./personaPromptSanitizer.js";
 import {resolvePersonaTimezone} from "./resolveTimezone.js";
 import {mirrorToLifeClock} from "../proactive/lifeClockOps.js";
 import {sendPersonaReadyPush} from "../push/sendPersonaReadyPush.js";
+import {deleteUserScopedAssets} from "../cleanup/deleteUserScopedAssets.js";
 import {
   Gender,
   GENDERS,
@@ -109,12 +109,6 @@ function validate(raw: unknown): PersonaInput {
     appearancePrompt: appearance,
     userTimezone,
   };
-}
-
-// Wipe everything under `personas/{uid}/` so a regenerate doesn't accumulate
-// orphaned reference/portrait files from prior attempts.
-async function deletePriorPersonaAssets(uid: string): Promise<void> {
-  await getStorage().bucket().deleteFiles({prefix: `personas/${uid}/`});
 }
 
 // Try the reference sheet with the user's appearance prompt as-is. If
@@ -235,10 +229,11 @@ async function runOnboard(args: {
   const {uid, input} = args;
   const docRef = getFirestore().doc(`users/${uid}/persona/main`);
 
-  // Write the doc upfront so the iOS client's Firestore listener has
-  // something to attach to even if the network call dies before we return.
-  // This wipes any prior orphaned state on this UID — onboarding is the
-  // only place a fresh persona is born, so `set` (not `update`) is correct.
+  // Replace the persona doc atomically: `set` (not merge) drops every
+  // prior field so the iOS listener sees a clean OLD → running transition
+  // with no leftover image URLs or backstory hanging around in the
+  // intermediate state. Onboarding is the only place a fresh persona is
+  // born, so a full overwrite is correct.
   await docRef.set({
     ...input,
     regenerateCount: 0,
@@ -249,10 +244,17 @@ async function runOnboard(args: {
     },
   });
 
-  // Bucket cleanup runs in parallel with the slowest single Replicate call;
-  // savePersonaImage uses UUID-suffixed filenames, so the in-flight delete
-  // can't race the new reference write.
-  const cleanupPromise = deletePriorPersonaAssets(uid);
+  // The iOS keychain restores the same Anonymous Auth uid across an
+  // uninstall, so storage + persona-bound subcollections (lifeClock,
+  // proactivePings, usage) from a previous install can survive. Wipe them
+  // in parallel with generation; preserve `premium` + `fcmTokens` (mirrors
+  // deleteUserData) and `persona` (we just wrote the new doc to it).
+  // Storage filenames under personas/{uid}/ are UUID-suffixed, so the
+  // in-flight delete cannot race the new reference write.
+  const cleanupPromise = deleteUserScopedAssets(uid, {
+    preserveSubcollections: ["premium", "fcmTokens", "persona"],
+    deleteUserDoc: false,
+  });
 
   const replicate = makeReplicateClient(REPLICATE_API_TOKEN.value());
   const openai = new OpenAI({apiKey: OPENAI_API_KEY.value()});
