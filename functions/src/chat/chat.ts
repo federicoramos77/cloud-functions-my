@@ -682,6 +682,10 @@ const STRUCTURED_OUTPUT_DIRECTIVE = [
   "    names of people in their life, ongoing situations. Importance 0.0 to 1.0.",
   "    0.9-1.0 core identity, 0.6-0.8 durable preference, 0.3-0.5 passing interest, 0.0-0.2 trivial.",
   "    Empty array if nothing worth keeping. Facts are about the USER, not about you.",
+  "    DEDUP: before emitting, check the \"What you remember about this user\" block above.",
+  "    If the new fact restates something already there, even with different wording",
+  "    (e.g. \"likes Men I Trust\" vs an existing \"is interested in Men I Trust\"),",
+  "    DO NOT emit it. Only emit genuinely new information.",
   "  selfFactCandidates: array of {text, kind, importance} objects, 0 to 3 entries.",
   "    Decide whether YOU just said anything new about yourself that is NOT already in your backstory",
   "    or in the \"Things you've already told this person\" block above. New self-facts go here so",
@@ -690,6 +694,9 @@ const STRUCTURED_OUTPUT_DIRECTIVE = [
   "    \"anecdote\" (a past event or story), \"preference\" (an opinion or taste),",
   "    \"ongoing\" (a current life thread like training for a marathon).",
   "    Do NOT include facts that contradict your backstory or earlier self-facts. Empty array if nothing new.",
+  "    DEDUP: before emitting, scan your backstory and the \"Things you've already told this person\"",
+  "    block. If the new self-fact restates something already there, even with different wording,",
+  "    DO NOT emit it. Only emit genuinely new information.",
   "    Self-facts are about YOU only.",
 ].join("\n");
 
