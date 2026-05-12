@@ -9,6 +9,7 @@ import {
   Gender,
   GENDERS,
   PersonaDoc,
+  PersonaWardrobe,
 } from "../persona/types.js";
 import {
   makeReplicateClient,
@@ -17,8 +18,10 @@ import {
 } from "../persona/personaImageGen.js";
 import {downloadPersonaReferenceAsDataURI} from "../persona/personaReference.js";
 import {sanitizeChatScene} from "../persona/personaPromptSanitizer.js";
-import {buildChatPhotoPrompt, buildChatPhotoScenePrompt} from "./photoPrompt.js";
-import {DAILY_IMAGE_CAP, isoToday} from "./usage.js";
+import {buildChatPhotoPrompt, buildChatPhotoScenePrompt, classifyScene} from "./photoPrompt.js";
+import {DAILY_IMAGE_CAP, DailyOutfitCache, isoToday, isoTodayInZone} from "./usage.js";
+import {pickDailyOutfit} from "./dailyOutfit.js";
+import {generateWardrobe} from "../persona/generateWardrobe.js";
 
 const REPLICATE_API_TOKEN = defineSecret("REPLICATE_API_TOKEN");
 const OPENAI_API_KEY = defineSecret("OPENAI_API_KEY");
@@ -59,6 +62,49 @@ async function generateChatScenePhotoWithSanitizeRetry(args: {
   }
 }
 
+/**
+ * Pulls the wardrobe off the persona doc. If it's missing (legacy
+ * persona created before this field existed), generates one inline and
+ * writes it back. On any backfill failure, returns `null` and the
+ * caller skips the outfit override (degrading to today's default
+ * photo behavior).
+ */
+async function loadOrBackfillWardrobe(args: {
+  uid: string;
+  personaDoc: PersonaDoc;
+  openai: OpenAI;
+}): Promise<PersonaWardrobe | null> {
+  const {uid, personaDoc, openai} = args;
+  if (personaDoc.wardrobe) return personaDoc.wardrobe;
+
+  try {
+    const wardrobe = await generateWardrobe({
+      input: {
+        displayName: personaDoc.displayName,
+        relationship: personaDoc.relationship,
+        age: personaDoc.age,
+        gender: personaDoc.gender,
+        personalityTraits: personaDoc.personalityTraits,
+        interests: personaDoc.interests,
+        textingStyle: personaDoc.textingStyle,
+        textingFrequency: personaDoc.textingFrequency,
+        appearancePrompt: personaDoc.appearancePrompt,
+        userTimezone: personaDoc.timezone ?? "UTC",
+      },
+      uid,
+      openai,
+    });
+    await getFirestore()
+      .doc(`users/${uid}/persona/main`)
+      .set({wardrobe}, {merge: true});
+    logger.info("wardrobeBackfill: complete", {uid});
+    return wardrobe;
+  } catch (err) {
+    logger.warn("wardrobeBackfill: failed", {uid, err: String(err)});
+    return null;
+  }
+}
+
 // Try the chat photo with the persona-supplied scene as-is. If gpt-image-2
 // flags it, ask gpt-5.4-mini to rewrite the scene into a moderation-safe
 // equivalent and try once more. Transient retries already happen inside
@@ -68,10 +114,11 @@ async function generateChatPhotoWithSanitizeRetry(args: {
   openai: OpenAI;
   persona: PersonaContext;
   scene: string;
+  outfit: string;
   referenceURI: string;
   uid: string;
 }): Promise<Buffer> {
-  const {replicate, openai, persona, scene, referenceURI, uid} = args;
+  const {replicate, openai, persona, scene, outfit, referenceURI, uid} = args;
   const baseOpts = {
     aspectRatio: "2:3" as const,
     quality: "low" as const,
@@ -81,7 +128,7 @@ async function generateChatPhotoWithSanitizeRetry(args: {
   try {
     return await runReplicateImage(replicate, {
       ...baseOpts,
-      prompt: buildChatPhotoPrompt(persona, scene, "casual everyday clothes"),
+      prompt: buildChatPhotoPrompt(persona, scene, outfit),
     });
   } catch (err) {
     if (!(err instanceof SensitiveContentError)) throw err;
@@ -93,7 +140,7 @@ async function generateChatPhotoWithSanitizeRetry(args: {
     });
     return await runReplicateImage(replicate, {
       ...baseOpts,
-      prompt: buildChatPhotoPrompt(persona, sanitizedScene, "casual everyday clothes"),
+      prompt: buildChatPhotoPrompt(persona, sanitizedScene, outfit),
     });
   }
 }
@@ -162,6 +209,7 @@ export const generateChatPhoto = onCall<unknown, Promise<GenerateChatPhotoRespon
     const usageData = (usageSnap.data() ?? {}) as {
       dailyImages?: Record<string, number>;
       recentImageIntents?: string[];
+      dailyOutfit?: DailyOutfitCache;
     };
     const imagesToday = usageData.dailyImages?.[today] ?? 0;
     const recent = usageData.recentImageIntents ?? [];
@@ -184,6 +232,7 @@ export const generateChatPhoto = onCall<unknown, Promise<GenerateChatPhotoRespon
       const openai = new OpenAI({apiKey: OPENAI_API_KEY.value()});
 
       let bytes: Buffer;
+      let pendingDailyOutfit: DailyOutfitCache | undefined = undefined;
       if (framing === "selfie") {
         const personaSnap = await getFirestore()
           .doc(`users/${uid}/persona/main`)
@@ -192,14 +241,35 @@ export const generateChatPhoto = onCall<unknown, Promise<GenerateChatPhotoRespon
         if (!personaDoc?.referenceStoragePath) {
           throw new Error("persona reference not found");
         }
-        const referenceURI = await downloadPersonaReferenceAsDataURI(
-          personaDoc.referenceStoragePath
-        );
+        // Kick off reference-image download and wardrobe load in parallel —
+        // they're independent and both can be slow on the first call.
+        const [referenceURI, wardrobe] = await Promise.all([
+          downloadPersonaReferenceAsDataURI(personaDoc.referenceStoragePath),
+          loadOrBackfillWardrobe({uid, personaDoc, openai}),
+        ]);
+        const personaToday = isoTodayInZone(personaDoc.timezone ?? "UTC");
+        const sceneCode = classifyScene(scene);
+        let resolvedOutfit = "casual everyday clothes"; // degraded fallback
+        if (wardrobe) {
+          if (sceneCode) {
+            resolvedOutfit = wardrobe.sceneOutfits[sceneCode] || "casual everyday clothes";
+          } else if (usageData.dailyOutfit?.date === personaToday) {
+            resolvedOutfit = usageData.dailyOutfit.description;
+            logger.info("dailyOutfit: cache hit", {uid, personaToday});
+          } else {
+            resolvedOutfit = await pickDailyOutfit({
+              openai, wardrobe, personaToday, uid,
+            });
+            pendingDailyOutfit = {date: personaToday, description: resolvedOutfit};
+          }
+        }
+
         bytes = await generateChatPhotoWithSanitizeRetry({
           replicate,
           openai,
           persona,
           scene,
+          outfit: resolvedOutfit,
           referenceURI,
           uid,
         });
@@ -215,11 +285,15 @@ export const generateChatPhoto = onCall<unknown, Promise<GenerateChatPhotoRespon
       logger.info("generateChatPhoto: complete", {uid, framing, sceneLen: scene.length});
       try {
         const newRing = [intentId, ...recent].slice(0, DEDUP_RING_SIZE);
+        const usagePayload: Record<string, unknown> = {
+          dailyImages: {[today]: FieldValue.increment(1)},
+          recentImageIntents: newRing,
+        };
+        if (pendingDailyOutfit) {
+          usagePayload.dailyOutfit = pendingDailyOutfit;
+        }
         await Promise.all([
-          usageRef.set({
-            dailyImages: {[today]: FieldValue.increment(1)},
-            recentImageIntents: newRing,
-          }, {merge: true}),
+          usageRef.set(usagePayload, {merge: true}),
           getFirestore().doc(`users/${uid}`).set({
             lastInteractionAt: FieldValue.serverTimestamp(),
           }, {merge: true}),
