@@ -1,6 +1,7 @@
 import {test} from "node:test";
 import assert from "node:assert/strict";
-import {classifyScene, extractPhotoIntent} from "./photoPrompt.js";
+import {classifyScene, extractPhotoIntent, buildChatPhotoPrompt} from "./photoPrompt.js";
+import type {PersonaContext} from "./types.js";
 
 test("extracts a selfie marker", () => {
   const out = extractPhotoIntent("hey look\n[photo:selfie: at the kitchen counter]");
@@ -80,4 +81,33 @@ test("classifyScene: word boundaries — substrings don't trigger", () => {
 test("classifyScene: nothing matches → null", () => {
   assert.equal(classifyScene("having coffee at the corner cafe"), null);
   assert.equal(classifyScene(""), null);
+});
+
+test("buildChatPhotoPrompt: includes the outfit section", () => {
+  const prompt = buildChatPhotoPrompt(
+    {gender: "woman", age: 27} as PersonaContext,
+    "in the kitchen making coffee",
+    "oversized white tee, light-wash baggy jeans, white sneakers"
+  );
+  assert.ok(prompt.includes("Outfit (today): oversized white tee"));
+  assert.ok(prompt.includes("Ignore the clothes in the reference image"));
+});
+
+test("buildChatPhotoPrompt: drops the old 'lived-in clothes' phrase", () => {
+  const prompt = buildChatPhotoPrompt(
+    {gender: "man", age: 30} as PersonaContext,
+    "at the cafe",
+    "navy henley, dark jeans, brown loafers"
+  );
+  assert.equal(prompt.includes("lived-in clothes"), false);
+});
+
+test("buildChatPhotoPrompt: includes scene and identity instructions", () => {
+  const prompt = buildChatPhotoPrompt(
+    {gender: "nonbinary", age: 24} as PersonaContext,
+    "on the rooftop at sunset",
+    "linen jumpsuit and white slip-ons"
+  );
+  assert.ok(prompt.includes("on the rooftop at sunset"));
+  assert.ok(prompt.includes("face, hair, skin tone"));
 });

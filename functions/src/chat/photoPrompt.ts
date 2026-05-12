@@ -9,10 +9,14 @@ const GENDER_SUBJECT: Record<Gender, string> = {
 
 // Builds the Replicate prompt for a chat-time photo. Identity (face, hair,
 // skin tone, age) is locked by the reference image fed in as `inputImages`,
-// so this prompt focuses on framing, scene, and a casual phone-camera look.
+// so this prompt focuses on framing, scene, the specific outfit for the day,
+// and a casual phone-camera look. The outfit is sourced from the persona's
+// wardrobe (daily pick, or scene override) — see `generateChatPhoto` and
+// `dailyOutfit.ts`.
 export function buildChatPhotoPrompt(
   persona: PersonaContext,
-  scene: string
+  scene: string,
+  outfit: string
 ): string {
   const subject = persona.age ?
     `${persona.age} year old ${GENDER_SUBJECT[persona.gender] ?? "person"}` :
@@ -25,6 +29,14 @@ export function buildChatPhotoPrompt(
     "",
     `Scene: ${scene}.`,
     "",
+    `Outfit (today): ${outfit}.`,
+    "",
+    "The reference image is the SOLE source of truth for face, hair, skin " +
+      "tone, freckles, eye color, age, and build. It is NOT the source of " +
+      "truth for clothing. Ignore the clothes in the reference image; the " +
+      "persona is wearing the Outfit described above, not what they wear " +
+      "in the reference.",
+    "",
     "Pick ONE framing that fits the scene best:",
     "- selfie: front camera, face and upper body close to the lens, mild " +
       "wide-angle distortion, the arm holding the phone may peek into frame.",
@@ -35,14 +47,11 @@ export function buildChatPhotoPrompt(
     "If a phone is visible at all, it must be the camera taking the photo — " +
       "never the subject scrolling a separate phone.",
     "",
-    "Identity matches the reference exactly: face, hair, skin tone and " +
-      "freckles, eye color, age, build. Do not smooth or 'improve' the face.",
-    "",
-    "Phone-camera look: wide-ish lens (24–28mm), auto-exposure, slightly " +
-      "tilted and off-center, visible skin texture, natural hair flyaways, " +
-      "lived-in clothes. One dominant ambient light source (window, lamp, " +
-      "restaurant pendant, screen glow) — never studio, never ring light. " +
-      "Mild exposure imperfections are realistic.",
+    "Phone-camera look: wide-ish lens (24-28mm), auto-exposure, slightly " +
+      "tilted and off-center, visible skin texture, natural hair flyaways. " +
+      "One dominant ambient light source (window, lamp, restaurant pendant, " +
+      "screen glow) — never studio, never ring light. Mild exposure " +
+      "imperfections are realistic.",
     "",
     "If the result could enter a photography contest, you've failed. Aim " +
       "for forgettable — the kind of photo a user swipes past in iMessage.",

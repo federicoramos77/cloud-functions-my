@@ -81,7 +81,7 @@ async function generateChatPhotoWithSanitizeRetry(args: {
   try {
     return await runReplicateImage(replicate, {
       ...baseOpts,
-      prompt: buildChatPhotoPrompt(persona, scene),
+      prompt: buildChatPhotoPrompt(persona, scene, "casual everyday clothes"),
     });
   } catch (err) {
     if (!(err instanceof SensitiveContentError)) throw err;
@@ -93,7 +93,7 @@ async function generateChatPhotoWithSanitizeRetry(args: {
     });
     return await runReplicateImage(replicate, {
       ...baseOpts,
-      prompt: buildChatPhotoPrompt(persona, sanitizedScene),
+      prompt: buildChatPhotoPrompt(persona, sanitizedScene, "casual everyday clothes"),
     });
   }
 }
