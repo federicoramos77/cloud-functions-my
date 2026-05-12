@@ -459,14 +459,32 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
       userFactCandidates: parsed.userFactCandidates,
       selfFactCandidates: parsed.selfFactCandidates,
     };
+    let photoIntentId: string | null = null;
     if (photoScene) {
+      photoIntentId = randomUUID();
       finalUpdate.photoIntent = {
-        id: randomUUID(),
+        id: photoIntentId,
         scene: photoScene,
         framing,
       };
     }
     await responseRef.update(finalUpdate);
+
+    // Photo bubbles don't go through the per-bubble loop above, so they'd
+    // arrive silently when the user is backgrounded — no push, just the photo
+    // showing up the next time they open the app. Send a dedicated push so
+    // the image gets the same notification treatment as a text bubble.
+    if (photoIntentId && fcmToken) {
+      const presenceFresh = await isPresenceForeground(uid);
+      if (!presenceFresh) {
+        await sendChatBubblePush(uid, fcmToken, {
+          responseId,
+          bubbleId: photoIntentId,
+          title: personaName,
+          text: framing === "pov" ? "📷 Photo" : "📷 Selfie",
+        });
+      }
+    }
 
     // Bump per-day message counter + lifetime total, stamp lastInteractionAt
     // for the cleanup cron, and reset the proactive scheduler's quiet-row
