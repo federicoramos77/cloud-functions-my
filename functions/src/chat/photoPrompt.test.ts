@@ -111,3 +111,28 @@ test("buildChatPhotoPrompt: includes scene and identity instructions", () => {
   assert.ok(prompt.includes("on the rooftop at sunset"));
   assert.ok(prompt.includes("face, hair, skin tone"));
 });
+
+test("buildChatPhotoPrompt: with anchor image, calls out the two-image roles", () => {
+  const prompt = buildChatPhotoPrompt(
+    {gender: "woman", age: 27} as PersonaContext,
+    "in the kitchen making coffee",
+    "oversized white tee, light-wash baggy jeans, white sneakers",
+    true
+  );
+  // Identity vs. outfit roles must be unambiguous.
+  assert.ok(prompt.includes("Image 1"));
+  assert.ok(prompt.includes("Image 2"));
+  assert.ok(prompt.includes("outfit reference"));
+  // No leftover single-image phrasing — would confuse the model.
+  assert.ok(!prompt.includes("Ignore the clothes in the reference image"));
+});
+
+test("buildChatPhotoPrompt: without anchor, keeps single-image identity wording", () => {
+  const prompt = buildChatPhotoPrompt(
+    {gender: "woman", age: 27} as PersonaContext,
+    "in the kitchen making coffee",
+    "oversized white tee, light-wash baggy jeans, white sneakers"
+  );
+  assert.ok(prompt.includes("Ignore the clothes in the reference image"));
+  assert.ok(!prompt.includes("Image 2"));
+});

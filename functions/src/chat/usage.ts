@@ -49,3 +49,23 @@ export interface DailyOutfitCache {
   date: string; // YYYY-MM-DD in persona's local timezone
   description: string; // one sentence, ≤200 chars
 }
+
+/**
+ * Outfit-bucket key used both as a Firestore field name on `usage/main`
+ * and as the suffix of the Storage anchor object path. Mirrors the dress
+ * codes from `classifyScene` plus a `"default"` bucket for scenes that
+ * don't trigger any rule (everyday daily outfit).
+ *
+ * Stored field: `outfitAnchors.{bucket} = "YYYY-MM-DD"`. When the cached
+ * date matches the persona's local today, the Storage object at
+ * `personas/{uid}/outfit-anchor-{bucket}.webp` is reused as a second
+ * `inputImages` entry to gpt-image-2 so subsequent same-day, same-bucket
+ * photos render the same clothes (not just the same outfit text).
+ */
+export type OutfitBucket =
+  | "default"
+  | "gym"
+  | "beach"
+  | "swim"
+  | "formal"
+  | "sleep";

@@ -13,14 +13,37 @@ const GENDER_SUBJECT: Record<Gender, string> = {
 // and a casual phone-camera look. The outfit is sourced from the persona's
 // wardrobe (daily pick, or scene override) — see `generateChatPhoto` and
 // `dailyOutfit.ts`.
+//
+// `hasOutfitAnchor` is set when the caller is also feeding a second image
+// (a prior chat photo from earlier today, same outfit bucket) so the model
+// can match the clothing visually instead of re-interpreting the outfit
+// text from scratch. The reference-image-roles block below differs in that
+// case to spell out which image governs identity vs. clothing.
 export function buildChatPhotoPrompt(
   persona: PersonaContext,
   scene: string,
-  outfit: string
+  outfit: string,
+  hasOutfitAnchor = false
 ): string {
   const subject = persona.age ?
     `${persona.age} year old ${GENDER_SUBJECT[persona.gender] ?? "person"}` :
     GENDER_SUBJECT[persona.gender] ?? "person";
+  const referenceRolesBlock = hasOutfitAnchor ?
+    "Two reference images are attached. Image 1 is the identity reference: " +
+      "use it as the SOLE source of truth for face, hair, skin tone, " +
+      "freckles, eye color, age, and build. Ignore its clothing. Image 2 " +
+      "is the outfit reference: a photo of the same person earlier today. " +
+      "Match the exact garments, colors, materials, fit, and silhouette of " +
+      "Image 2's clothing as closely as you can. Ignore Image 2's face, " +
+      "pose, framing, lighting, and background — only the outfit transfers. " +
+      "If Image 1 and Image 2 disagree about hair length, skin tone, or " +
+      "body, Image 1 wins; if they disagree about clothing, Image 2 wins. " +
+      "The Outfit text above is a description of what Image 2 already shows." :
+    "The reference image is the SOLE source of truth for face, hair, skin " +
+      "tone, freckles, eye color, age, and build. It is NOT the source of " +
+      "truth for clothing. Ignore the clothes in the reference image; the " +
+      "persona is wearing the Outfit described above, not what they wear " +
+      "in the reference.";
   return [
     `A casual phone snapshot of a ${subject} — the same exact person as in ` +
       "the reference image — taken just now and texted to a friend. Vibe: " +
@@ -31,11 +54,7 @@ export function buildChatPhotoPrompt(
     "",
     `Outfit (today): ${outfit}.`,
     "",
-    "The reference image is the SOLE source of truth for face, hair, skin " +
-      "tone, freckles, eye color, age, and build. It is NOT the source of " +
-      "truth for clothing. Ignore the clothes in the reference image; the " +
-      "persona is wearing the Outfit described above, not what they wear " +
-      "in the reference.",
+    referenceRolesBlock,
     "",
     "Pick ONE framing that fits the scene best:",
     "- selfie: front camera, face and upper body close to the lens, mild " +
@@ -47,18 +66,21 @@ export function buildChatPhotoPrompt(
     "If a phone is visible at all, it must be the camera taking the photo — " +
       "never the subject scrolling a separate phone.",
     "",
-    "Phone-camera look: wide-ish lens (24-28mm), auto-exposure, slightly " +
-      "tilted and off-center, visible skin texture, natural hair flyaways. " +
-      "One dominant ambient light source (window, lamp, restaurant pendant, " +
-      "screen glow) — never studio, never ring light. Mild exposure " +
-      "imperfections are realistic.",
+    "The photo should look like it was taken on a modern phone with a " +
+      "wide-ish lens around 24-28mm, auto-exposure, slightly tilted and " +
+      "off-center. Skin shows real texture and pores, with the kind of small " +
+      "imperfections any unedited phone photo has. The hair is sharp and " +
+      "clearly in focus, matching the length, color, and style from the " +
+      "reference image. The whole frame is in deep focus — both the face " +
+      "and the hair stay crisp, and the background does not blur into a " +
+      "shallow depth-of-field haze that softens the hair edges. Lighting " +
+      "comes from a single ambient source like a window, a lamp, a pendant, " +
+      "or the glow of a screen.",
     "",
-    "If the result could enter a photography contest, you've failed. Aim " +
-      "for forgettable — the kind of photo a user swipes past in iMessage.",
-    "",
-    "Forbidden: watermarks, text overlays, logos, model pose, beauty-filter " +
-      "smoothing, tripod, selfie stick, HDR over-processing, AI-typical " +
-      "'overcooked' look.",
+    "There are no watermarks, captions, text overlays, or logos anywhere in " +
+      "the image. The subject is not posing for a camera and the photo is " +
+      "not beauty-filtered or smoothed. Nothing about it should suggest a " +
+      "tripod, a selfie stick, HDR processing, or a polished editorial look.",
   ].join("\n");
 }
 
