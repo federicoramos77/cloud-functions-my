@@ -116,3 +116,50 @@ export function buildChatPhotoScenePrompt(
       "HDR over-processing, AI-typical 'overcooked' look.",
   ].join("\n");
 }
+
+export type DressCode = "gym" | "beach" | "swim" | "formal" | "sleep";
+
+// Order matters: swim before beach so a "pool at the beach" goes to swim.
+// All matchers use word boundaries to avoid "shoreline" → beach,
+// "runner-up" → gym, etc.
+const SCENE_RULES: ReadonlyArray<{code: DressCode; pattern: RegExp}> = [
+  {
+    code: "swim",
+    pattern: /\b(pool|swimming|swimsuit|bikini|trunks)\b/i,
+  },
+  {
+    code: "beach",
+    pattern: /\b(beach|ocean|shore|boardwalk)\b/i,
+  },
+  {
+    code: "gym",
+    pattern: /\b(gym|workout|lifting|yoga|run|running|jog|jogging|hike|hiking)\b/i,
+  },
+  {
+    code: "formal",
+    pattern: /\b(wedding|gala|formal|black tie|ceremony|fancy dinner)\b/i,
+  },
+];
+
+// Sleep is two-condition. "Pajamas"/"pjs" alone always matches; otherwise the
+// scene needs both "in bed" AND one of {morning, just woke, sleep, tired}.
+const SLEEP_PJ_PATTERN = /\b(pajamas|pjs)\b/i;
+const SLEEP_IN_BED_PATTERN = /\bin bed\b/i;
+const SLEEP_DROWSY_PATTERN = /\b(morning|just woke|sleep|tired)\b/i;
+
+/**
+ * Returns the dress-code key for the given scene, or `null` if no scene
+ * rule matches and the daily outfit should be used.
+ *
+ * Pure, deterministic, no LLM call.
+ */
+export function classifyScene(scene: string): DressCode | null {
+  for (const {code, pattern} of SCENE_RULES) {
+    if (pattern.test(scene)) return code;
+  }
+  if (SLEEP_PJ_PATTERN.test(scene)) return "sleep";
+  if (SLEEP_IN_BED_PATTERN.test(scene) && SLEEP_DROWSY_PATTERN.test(scene)) {
+    return "sleep";
+  }
+  return null;
+}
