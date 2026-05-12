@@ -17,6 +17,7 @@ import {
 } from "./personaImageGen.js";
 import {bytesToDataURI} from "./personaReference.js";
 import {generateBackstory} from "./generateBackstory.js";
+import {generateWardrobe} from "./generateWardrobe.js";
 import {sanitizeAppearancePrompt} from "./personaPromptSanitizer.js";
 import {resolvePersonaTimezone} from "./resolveTimezone.js";
 import {mirrorToLifeClock} from "../proactive/lifeClockOps.js";
@@ -262,10 +263,11 @@ async function runOnboard(args: {
   // 1) Reference sheet (slowest single Replicate call, ~30s) runs in
   //    parallel with backstory generation (one OpenAI call, ~5s) so the
   //    text generation hides under the image's wall-clock cost.
-  logger.info("onboardCreatePersona: generating reference + backstory", {uid});
-  const [referenceBytes, backstory] = await Promise.all([
+  logger.info("onboardCreatePersona: generating reference + backstory + wardrobe", {uid});
+  const [referenceBytes, backstory, wardrobe] = await Promise.all([
     generateReferenceWithSanitizeRetry({replicate, openai, input, uid}),
     generateBackstory({input, uid, openai}),
+    generateWardrobe({input, uid, openai}),
   ]);
 
   // Surface any cleanup failure before we start saving new files.
@@ -323,6 +325,7 @@ async function runOnboard(args: {
   await Promise.all([
     docRef.update({
       backstory,
+      wardrobe,
       timezone: personaTimezone,
       referenceStoragePath: reference.storagePath,
       referenceURL: reference.signedURL,
