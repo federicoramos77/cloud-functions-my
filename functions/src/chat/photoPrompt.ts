@@ -7,21 +7,9 @@ const GENDER_SUBJECT: Record<Gender, string> = {
   nonbinary: "androgynous person",
 };
 
-/**
- * Builds the Replicate prompt for a chat-time photo. gpt-image-2 follows
- * imperative directives extremely well, so this prompt is dense and rigid:
- * photo-taking logic, identity lock, real-camera aesthetic, exclusions.
- *
- * The conceit is that the persona is sending a photo *they just took with
- * their phone*, so the image must obey real photo-taking logic: a person
- * can't take a photo of themselves while casually scrolling a different
- * phone. That's the most common generative failure mode (the "stock photo
- * of a woman holding a phone in her kitchen") and we forbid it explicitly.
- *
- * Identity (face, hair, skin tone, age) is locked by the reference image
- * fed in as `inputImages`; this prompt only describes context + photo
- * geometry + aesthetic.
- */
+// Builds the Replicate prompt for a chat-time photo. Identity (face, hair,
+// skin tone, age) is locked by the reference image fed in as `inputImages`,
+// so this prompt focuses on framing, scene, and a casual phone-camera look.
 export function buildChatPhotoPrompt(
   persona: PersonaContext,
   scene: string
@@ -30,132 +18,38 @@ export function buildChatPhotoPrompt(
     `${persona.age} year old ${GENDER_SUBJECT[persona.gender] ?? "person"}` :
     GENDER_SUBJECT[persona.gender] ?? "person";
   return [
-    `A casual, mundane phone snapshot of a ${subject} (the same exact ` +
-      "person as in the reference image). Photo-dump quality, not content. " +
-      "They grabbed their phone, took the shot in two seconds, and texted " +
-      "it to a friend without thinking about how it looks.",
-    "",
-    "VIBE REFERENCE: BeReal, iMessage thread between friends, Snapchat " +
-      "memory, casual photo dump. NOT: Instagram grid, dating-app primary, " +
-      "magazine editorial, fashion lookbook, influencer post, Apple iPhone " +
-      "marketing photo.",
+    `A casual phone snapshot of a ${subject} — the same exact person as in ` +
+      "the reference image — taken just now and texted to a friend. Vibe: " +
+      "BeReal, iMessage between friends, photo dump. Not Instagram, not " +
+      "magazine, not fashion shoot.",
     "",
     `Scene: ${scene}.`,
     "",
-    "=== PHOTO-TAKING LOGIC ===",
-    "This image is supposedly taken by the person in it. Pick exactly ONE of " +
-      "these four framings, whichever fits the scene best, and obey it strictly:",
+    "Pick ONE framing that fits the scene best:",
+    "- selfie: front camera, face and upper body close to the lens, mild " +
+      "wide-angle distortion, the arm holding the phone may peek into frame.",
+    "- mirror selfie: subject visible in a mirror with the phone held in " +
+      "front of them — the phone IS the camera taking this picture.",
+    "- candid: subject doing the activity, captured a moment ago by a " +
+      "friend they're with. No phone in frame.",
+    "If a phone is visible at all, it must be the camera taking the photo — " +
+      "never the subject scrolling a separate phone.",
     "",
-    "(a) FRONT-CAMERA SELFIE — subject's face and upper body close to the " +
-      "lens (30-50cm subject distance). Mild wide-angle distortion typical " +
-      "of a phone front camera (slight nose-forward effect, ears appear " +
-      "smaller). The arm holding the phone may be visible at the bottom or " +
-      "edge of the frame as a natural anchor. Eye contact with the lens is " +
-      "optional.",
+    "Identity matches the reference exactly: face, hair, skin tone and " +
+      "freckles, eye color, age, build. Do not smooth or 'improve' the face.",
     "",
-    "(b) MIRROR SELFIE — subject visible in a mirror, half or full body. " +
-      "The phone IS visible in the mirror, held in front of the face or at " +
-      "chest height, because that phone is the camera taking the picture. " +
-      "Bathroom, bedroom, hallway, or gym mirror with realistic surroundings.",
+    "Phone-camera look: wide-ish lens (24–28mm), auto-exposure, slightly " +
+      "tilted and off-center, visible skin texture, natural hair flyaways, " +
+      "lived-in clothes. One dominant ambient light source (window, lamp, " +
+      "restaurant pendant, screen glow) — never studio, never ring light. " +
+      "Mild exposure imperfections are realistic.",
     "",
-    "(c) POV / NO-FACE — point-of-view from the subject's eyes. You see " +
-      "their hands, their lap, food on the table, a pet, scenery, the view " +
-      "out a window. Their face is NOT in frame. This is the persona showing " +
-      "the user something they are looking at.",
+    "If the result could enter a photography contest, you've failed. Aim " +
+      "for forgettable — the kind of photo a user swipes past in iMessage.",
     "",
-    "(d) CANDID BY A FRIEND — the subject is doing the activity in the " +
-      "scene, captured a moment ago by someone they are with. NO phone is " +
-      "visible anywhere in the frame. Slight motion blur or imperfect " +
-      "timing is fine.",
-    "",
-    "=== HARD RULES — VIOLATIONS RUIN THE ILLUSION ===",
-    "- NEVER show the subject holding, scrolling, or looking at a phone " +
-      "unless the phone IS the camera (framings a or b only).",
-    "- A person sitting in a kitchen, on a couch, or in bed casually using " +
-      "their phone is FORBIDDEN here, because that phone would have to be " +
-      "the one taking this picture — a physical impossibility.",
-    "- No second phone, no laptop with the subject's face on screen, no " +
-      "tripod or selfie-stick (this is a real instant phone snap, not a vlog).",
-    "",
-    "=== IDENTITY LOCK (treat the reference image as ground truth) ===",
-    "- Face structure, jawline, nose shape, eye shape, lip shape: identical " +
-      "to the reference.",
-    "- Hair: identical color, length, texture, style.",
-    "- Eyes: identical color.",
-    "- Skin: identical tone and undertone, including any visible freckles, " +
-      "moles, or birthmarks present in the reference.",
-    "- Apparent age: identical.",
-    "- Body type and build: identical.",
-    "- Do NOT 'improve' the face. Match the reference's natural asymmetries " +
-      "and imperfections precisely.",
-    "",
-    "=== CAMERA AND LENS ===",
-    "- Auto-everything, two-second capture. Looks like 80% of someone's " +
-      "camera roll, not the 1% that gets posted.",
-    "- Wide-ish phone lens (24-28mm equivalent). Mild barrel distortion " +
-      "at the frame edges, especially on selfies. Slight on-device " +
-      "sharpening, faint digital noise in shadows.",
-    "- Flat, normal phone-camera look. No portrait-lens compression, no " +
-      "cinematic feel, no DSLR vibe.",
-    "",
-    "=== LIGHTING ===",
-    "- Exactly ONE dominant ambient source: window daylight, overcast sky, " +
-      "interior tungsten, restaurant pendant, candlelight, screen glow. " +
-      "Whatever fits the scene.",
-    "- Mixed color temperatures are realistic and welcome (warm interior + " +
-      "cool window light combine like real life).",
-    "- NEVER softbox, NEVER ring light unless explicitly part of the scene, " +
-      "NEVER three-point studio lighting (key + fill + rim).",
-    "- Exposure imperfect: a slight blown highlight on a window, slight " +
-      "muddy shadow under a chin or in a corner. Real phone auto-exposure.",
-    "- White balance slightly off in the way phone auto-WB lands.",
-    "",
-    "=== COMPOSITION ===",
-    "- Slightly off-center, slightly tilted, slightly handheld. NOT planned, " +
-      "NOT centered, NOT magazine-grade.",
-    "- Head can be cropped at the top, an arm can run off-frame, a corner " +
-      "can be empty. This is a real instant capture.",
-    "- Rule-of-thirds violations are FINE.",
-    "- One genuine moment, not a posed sequence.",
-    "",
-    "=== SKIN, FACE, HAIR, OUTFIT REALISM ===",
-    "- Visible skin texture: pores, faint fine lines, normal asymmetry, " +
-      "mild eye bags if present in reference. NO smoothing, NO airbrushing, " +
-      "NO beauty filter.",
-    "- Hair has individual flyaways and natural strand variation. Not " +
-      "every-strand-perfect.",
-    "- Eyes have natural moisture, faint redness in the sclera, normal " +
-      "tear line. NOT glistening glamour-shot eyes.",
-    "- Outfit appropriate for the scene: simple, lived-in, slightly " +
-      "wrinkled. NO fashion-shoot styling, NO color-coordinated outfits.",
-    "",
-    "=== ENVIRONMENT ===",
-    "- Real, lived-in backgrounds. A coffee mug, a charger cable, a folded " +
-      "blanket, a half-read book, a dish in the sink — small mundane " +
-      "details that signal a real space.",
-    "- Architecture and furniture consistent with the scene's location and " +
-      "the subject's apparent life.",
-    "- People in the background may be partially visible, slightly out of " +
-      "focus, or blurry from movement.",
-    "",
-    "=== FAILURE STATE ===",
-    "If the result could plausibly enter a community photography contest, " +
-      "you have FAILED. Target a forgettable photo — the kind a user would " +
-      "swipe past in their iMessage thread without lingering. Aim DOWN.",
-    "",
-    "=== HARD EXCLUSIONS ===",
-    "- No studio lighting of any kind.",
-    "- No magazine-cover composition or symmetry.",
-    "- No model pose (hand on hip, exaggerated smile, body angled for camera).",
-    "- No plastic skin, no glass-smooth texture, no perfect symmetry.",
-    "- No stock-photo lifestyle clichés.",
-    "- No watermarks, no text overlays, no logos, no captions, no Getty/" +
-      "Shutterstock signatures.",
-    "- No multiple identical-looking people in the background.",
-    "- No HDR over-processing, no AI-typical 'overcooked' look.",
-    "",
-    "Output: a single photorealistic image that could pass as a real " +
-      "iPhone photo just texted from one friend to another.",
+    "Forbidden: watermarks, text overlays, logos, model pose, beauty-filter " +
+      "smoothing, tripod, selfie stick, HDR over-processing, AI-typical " +
+      "'overcooked' look.",
   ].join("\n");
 }
 
@@ -192,15 +86,9 @@ export function extractPhotoIntent(text: string): {
 
 export type {PhotoFraming};
 
-/**
- * Builds the Replicate prompt for a chat-time POV photo — first-person
- * view of what the persona is looking at, with no body parts (except
- * possibly a hand at the bottom edge) in frame. No reference image is
- * fed in: there's no identity to lock when the subject isn't visible.
- *
- * Drops the IDENTITY LOCK and the (a)/(b)/(d) framings from the selfie
- * prompt, keeps the rest of the camera/lighting/composition discipline.
- */
+// POV variant — first-person view of what the persona is looking at. No
+// reference image is fed in (there's no identity to lock when the subject
+// isn't visible).
 export function buildChatPhotoScenePrompt(
   persona: PersonaContext,
   scene: string
@@ -209,54 +97,22 @@ export function buildChatPhotoScenePrompt(
     `${persona.age} year old ${GENDER_SUBJECT[persona.gender] ?? "person"}` :
     GENDER_SUBJECT[persona.gender] ?? "person";
   return [
-    `A casual, mundane first-person phone snapshot from the perspective of a ${subject}. ` +
-      "They held up their phone and took a quick shot of what they're looking at right now to send to a friend. " +
-      "The photographer is NOT in frame except possibly their hand holding something at the bottom edge.",
-    "",
-    "VIBE REFERENCE: BeReal, iMessage thread between friends, Snapchat memory, casual photo dump. " +
-      "NOT: Instagram grid, magazine editorial, fashion lookbook, influencer post.",
+    `A casual first-person phone snapshot from a ${subject}'s point of ` +
+      "view — they held up their phone and shot what they're looking at " +
+      "right now to send to a friend. Vibe: BeReal, iMessage between " +
+      "friends, photo dump. Not Instagram, not magazine.",
     "",
     `Scene: ${scene}.`,
     "",
-    "=== HARD RULES — VIOLATIONS RUIN THE ILLUSION ===",
-    "- The photographer is NOT visible. No face, no full body, no torso — at most their hand " +
-      "or fingers holding an object near the bottom edge of the frame.",
-    "- No mirror reflections of a person.",
-    "- No second phone, no laptop with a person's face on screen, no tripod or selfie-stick.",
+    "The photographer is NOT in frame except possibly a hand or fingers at " +
+      "the bottom edge. No face, no torso, no mirror reflection of a person.",
     "",
-    "=== CAMERA AND LENS ===",
-    "- Auto-everything, two-second capture. Looks like 80% of someone's camera roll.",
-    "- Wide-ish phone lens (24-28mm equivalent). Mild barrel distortion at the frame edges. " +
-      "Slight on-device sharpening, faint digital noise in shadows.",
-    "- Flat, normal phone-camera look. No portrait-lens compression, no cinematic feel.",
+    "Phone-camera look: wide-ish lens (24–28mm), auto-exposure, slightly " +
+      "tilted and off-center. One dominant ambient light source (window, " +
+      "lamp, restaurant pendant, screen glow) — never studio, never ring " +
+      "light. Mild exposure imperfections are realistic.",
     "",
-    "=== LIGHTING ===",
-    "- Exactly ONE dominant ambient source: window daylight, overcast sky, interior tungsten, " +
-      "restaurant pendant, candlelight, screen glow. Whatever fits the scene.",
-    "- Mixed color temperatures are realistic and welcome.",
-    "- NEVER softbox, NEVER ring light unless explicitly part of the scene, NEVER three-point studio lighting.",
-    "- Exposure imperfect: slight blown highlight or muddy shadow. Real phone auto-exposure.",
-    "",
-    "=== COMPOSITION ===",
-    "- Slightly off-center, slightly tilted, slightly handheld. NOT planned, NOT magazine-grade.",
-    "- Edges of objects can be cropped, a corner can be empty. Real instant capture.",
-    "- One genuine moment.",
-    "",
-    "=== ENVIRONMENT ===",
-    "- Real, lived-in backgrounds. Mundane details that signal a real space.",
-    "- Architecture and furniture consistent with the scene's location.",
-    "",
-    "=== FAILURE STATE ===",
-    "If the result could plausibly enter a community photography contest, you have FAILED. " +
-      "Target a forgettable photo — the kind a user would swipe past in their iMessage thread.",
-    "",
-    "=== HARD EXCLUSIONS ===",
-    "- No studio lighting of any kind.",
-    "- No watermarks, no text overlays, no logos, no captions.",
-    "- No HDR over-processing, no AI-typical 'overcooked' look.",
-    "- No human face or body of any subject — even bystanders should be partially out of frame, " +
-      "blurred, or absent unless the scene specifically calls for them.",
-    "",
-    "Output: a single photorealistic image that could pass as a real iPhone POV photo just texted from one friend to another.",
+    "Forbidden: watermarks, text overlays, logos, tripod, selfie stick, " +
+      "HDR over-processing, AI-typical 'overcooked' look.",
   ].join("\n");
 }
