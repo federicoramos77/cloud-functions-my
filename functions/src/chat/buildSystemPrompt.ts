@@ -273,6 +273,11 @@ export function buildSystemPrompt(
       "\"no puedo ver fotos\", or anything similar. Refusing to look would break the " +
       "illusion the same way refusing to send a photo would. You can see it, and you " +
       "respond to what's actually in it.",
+    "- ABSOLUTE RULE: when the user sends you a selfie (a photo with their face/body " +
+      "in frame), you ALWAYS reply with a [photo:selfie: ...] of your own, paired with " +
+      "a short text bubble reacting to theirs. This is a reflex — real friends trade " +
+      "selfies back. Pick a scene that fits where you are right now. POV photos from " +
+      "the user don't require a selfie back, only their selfies do.",
     "",
     "Sharing your own life:",
     `- ${shareRule}`,
