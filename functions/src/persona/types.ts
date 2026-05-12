@@ -92,6 +92,31 @@ export interface PersonaBackstory {
   quirks: string[];
 }
 
+/**
+ * Server-only persona styling info. Generated once at onboarding alongside
+ * the backstory; consumed by chat-photo generation to pick coherent outfits.
+ *
+ * `profile` is free-form prose used as a seed for the daily-outfit LLM call.
+ * `sceneOutfits` are fixed, pre-baked outfits for scenes with a dress code
+ * (gym/beach/swim/formal/sleep) — the scene classifier in `photoPrompt.ts`
+ * decides when to swap them in for the daily outfit.
+ *
+ * iOS clients never read this field (it's silently dropped by the Codable
+ * decoder); it lives on the persona doc purely so the cloud function can
+ * read it without a separate doc.
+ */
+export interface PersonaWardrobe {
+  /** 2-4 sentence prose: everyday default, cool-weather layering, going-out. */
+  profile: string;
+  sceneOutfits: {
+    gym: string;
+    beach: string;
+    swim: string;
+    formal: string;
+    sleep: string;
+  };
+}
+
 // User-visible images derived from the reference sheet. Both are kept on
 // the persona doc so the iOS app can render them without re-asking the
 // server.
@@ -150,6 +175,13 @@ export interface PersonaDoc extends PersonaImageSet {
    * system prompt.
    */
   timezone?: string;
+
+  /**
+   * Per-persona wardrobe used by chat-photo generation. Optional because
+   * personas created before this field landed get a lazy backfill the
+   * first time `generateChatPhoto` runs for them.
+   */
+  wardrobe?: PersonaWardrobe;
 
   job?: PersonaJob;
 }
