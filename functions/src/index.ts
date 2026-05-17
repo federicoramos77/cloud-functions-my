@@ -11,7 +11,7 @@ export {generateChatPhoto} from "./chat/generateChatPhoto.js";
 export {moderate} from "./moderation/moderate.js";
 export {registerFcmToken} from "./push/registerFcmToken.js";
 export {setUserTimeZone} from "./proactive/setUserTimeZone.js";
-export {proactiveMessage} from "./proactive/proactiveMessage.js";
+export {setProactiveContext} from "./proactive/setProactiveContext.js";
 export {tickProactiveLifeClock} from "./proactive/tickProactiveLifeClock.js";
 export {recordEntitlement} from "./billing/recordEntitlement.js";
 export {pruneStaleUsers} from "./cleanup/pruneStaleUsers.js";

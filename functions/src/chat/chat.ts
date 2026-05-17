@@ -32,7 +32,8 @@ import {
 import {resolvePersonaTimezone} from "../persona/resolveTimezone.js";
 import {extractPhotoIntent, PhotoFraming} from "./photoPrompt.js";
 import {DAILY_IMAGE_CAP, DAILY_MESSAGE_CAP, isoToday} from "./usage.js";
-import {readFcmToken, sendChatBubblePush} from "../push/sendChatBubblePush.js";
+import {sendChatBubblePush} from "../push/sendChatBubblePush.js";
+import {readFcmToken} from "../push/fcmTokenManagement.js";
 const OPENAI_API_KEY = defineSecret("OPENAI_API_KEY");
 const OPENAI_MODEL = "gpt-5.4";
 // Cap the rolling history we feed the model — older context gets truncated
@@ -250,6 +251,7 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
       userTimezone: input.userTimezone,
       nowISO: input.userNowISO,
       minutesSinceLastMessage,
+      lastMessageISO: input.lastMessageISO,
     };
 
     const usageData = (usageSnap.data() ?? {}) as {

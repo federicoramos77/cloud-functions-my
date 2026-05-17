@@ -3,6 +3,7 @@ import {PersonaContext} from "./types.js";
 import {
   bucketMinutesSinceLastMessage,
   dayPart,
+  describeGap,
   formatTimeOfDay,
   holiday,
   prettyTzLabel,
@@ -70,6 +71,14 @@ export interface PersonaContextBlock {
   nowISO: string;
   /** Undefined → first conversation. <60 → omitted in render. */
   minutesSinceLastMessage: number | undefined;
+  /**
+   * ISO 8601 timestamp of the user's previous turn. Used together with
+   * `userTimezone` to detect session boundaries (overnight gap, day
+   * rollover, etc.) so the prompt can tell the model the new message is
+   * a fresh moment rather than a delayed continuation. Falls back to the
+   * coarse minute bucket when absent.
+   */
+  lastMessageISO?: string;
 }
 
 function buildContextBlock(c: PersonaContextBlock): string {
@@ -100,7 +109,27 @@ function buildContextBlock(c: PersonaContextBlock): string {
 
   if (c.minutesSinceLastMessage === undefined) {
     lines.push("- This is your first conversation.");
+  } else if (c.lastMessageISO) {
+    const gap = describeGap(c.lastMessageISO, c.nowISO, c.userTimezone);
+    if (gap !== null) {
+      const directive = gap.isSessionBoundary ?
+        // Encodes the human reflex after a sleep / multi-hour break: react
+        // to whatever the user just sent first, on its own terms. Don't
+        // glue this new message onto the previous topic as if no time
+        // passed. A brief acknowledgement of the gap ("morning") is
+        // optional, never forced.
+        "Treat this as a new moment in their day. React to what they just " +
+        "sent on its own terms, not as a continuation of what you were " +
+        "discussing before. Don't reach back into the previous topic " +
+        "unless they bring it up first. A brief acknowledgement of the " +
+        "gap is fine but not required." :
+        "Pick up naturally.";
+      lines.push(`- Last time you texted: ${gap.label}. ${directive}`);
+    }
   } else {
+    // Older iOS clients during a rollout may not send lastMessageISO yet;
+    // fall back to the coarse minute bucket so the prompt still gets a
+    // time-since line.
     const bucket = bucketMinutesSinceLastMessage(c.minutesSinceLastMessage);
     if (bucket !== null) {
       lines.push(`- Last time you texted: ${bucket}. Pick up naturally.`);

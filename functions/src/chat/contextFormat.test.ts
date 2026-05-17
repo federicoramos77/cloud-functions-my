@@ -6,6 +6,7 @@ import {
   dayPart,
   holiday,
   bucketMinutesSinceLastMessage,
+  describeGap,
 } from "./contextFormat.js";
 
 test("prettyTzLabel drops continent prefix and unders", () => {
@@ -55,4 +56,84 @@ test("bucketMinutesSinceLastMessage produces natural-language buckets", () => {
   assert.equal(bucketMinutesSinceLastMessage(60 * 24 * 10), "a week ago");
   assert.equal(bucketMinutesSinceLastMessage(60 * 24 * 20), "2 weeks ago");
   assert.equal(bucketMinutesSinceLastMessage(60 * 24 * 60), "over a month ago");
+});
+
+test("describeGap returns null for mid-flow gaps under 60 minutes", () => {
+  const last = "2026-05-13T13:00:00Z";
+  const now = "2026-05-13T13:30:00Z";
+  assert.equal(describeGap(last, now, "Europe/Madrid"), null);
+});
+
+test("describeGap flags overnight late-night → morning as a session boundary", () => {
+  // User local tz Buenos Aires (UTC-3). Last message 2026-05-12 23:30 local
+  // (= 2026-05-13 02:30Z). Now 2026-05-13 09:00 local (= 12:00Z).
+  const last = "2026-05-13T02:30:00Z";
+  const now = "2026-05-13T12:00:00Z";
+  const tz = "America/Argentina/Buenos_Aires";
+  const gap = describeGap(last, now, tz);
+  assert.ok(gap !== null);
+  assert.equal(gap?.isSessionBoundary, true);
+  assert.equal(gap?.label, "late last night");
+});
+
+test("describeGap labels yesterday-evening → today as 'last night'", () => {
+  // Madrid (UTC+2 in May). Last 2026-05-12 19:00 local (17:00Z). Now
+  // 2026-05-13 10:00 local (08:00Z).
+  const last = "2026-05-12T17:00:00Z";
+  const now = "2026-05-13T08:00:00Z";
+  const gap = describeGap(last, now, "Europe/Madrid");
+  assert.equal(gap?.label, "last night");
+  assert.equal(gap?.isSessionBoundary, true);
+});
+
+test("describeGap labels yesterday-afternoon → today as 'yesterday'", () => {
+  const last = "2026-05-12T13:00:00Z";
+  const now = "2026-05-13T11:00:00Z";
+  const gap = describeGap(last, now, "Europe/Madrid");
+  assert.equal(gap?.label, "yesterday");
+  assert.equal(gap?.isSessionBoundary, true);
+});
+
+test("describeGap returns non-boundary for short same-day gaps", () => {
+  const last = "2026-05-13T10:00:00Z";
+  const now = "2026-05-13T12:30:00Z";
+  const gap = describeGap(last, now, "Europe/Madrid");
+  assert.equal(gap?.label, "a couple of hours ago");
+  assert.equal(gap?.isSessionBoundary, false);
+});
+
+test("describeGap flags long same-day gaps as session boundaries", () => {
+  // 7 hours apart, same Madrid calendar day.
+  const last = "2026-05-13T06:00:00Z"; // 08:00 local
+  const now = "2026-05-13T13:00:00Z"; // 15:00 local
+  const gap = describeGap(last, now, "Europe/Madrid");
+  assert.equal(gap?.label, "earlier today");
+  assert.equal(gap?.isSessionBoundary, true);
+});
+
+test("describeGap returns multi-day labels with boundary flag", () => {
+  assert.deepEqual(
+    describeGap("2026-05-10T12:00:00Z", "2026-05-13T12:00:00Z", "Europe/Madrid"),
+    {label: "3 days ago", isSessionBoundary: true}
+  );
+  assert.deepEqual(
+    describeGap("2026-05-03T12:00:00Z", "2026-05-13T12:00:00Z", "Europe/Madrid"),
+    {label: "a week ago", isSessionBoundary: true}
+  );
+  assert.deepEqual(
+    describeGap("2026-04-27T12:00:00Z", "2026-05-13T12:00:00Z", "Europe/Madrid"),
+    {label: "2 weeks ago", isSessionBoundary: true}
+  );
+});
+
+test("describeGap uses local tz for date rollover, not UTC", () => {
+  // Buenos Aires (UTC-3). 2026-05-13 02:00 UTC = 2026-05-12 23:00 local.
+  // 2026-05-13 04:00 UTC = 2026-05-13 01:00 local. So in local time this
+  // is an overnight gap (yesterday → today), even though the absolute
+  // delta is only 2h.
+  const last = "2026-05-13T02:00:00Z";
+  const now = "2026-05-13T04:00:00Z";
+  const gap = describeGap(last, now, "America/Argentina/Buenos_Aires");
+  assert.equal(gap?.isSessionBoundary, true);
+  assert.equal(gap?.label, "late last night");
 });

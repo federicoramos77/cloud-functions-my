@@ -1,37 +1,7 @@
-import {getFirestore, FieldValue} from "firebase-admin/firestore";
 import {getMessaging} from "firebase-admin/messaging";
 import * as logger from "firebase-functions/logger";
-
-// Body cap so iOS lock-screen notifications stay readable. Anything past the
-// cutoff is replaced with an ellipsis — the full bubble is already in the
-// response doc and renders normally on app launch.
-const NOTIFICATION_BODY_MAX = 140;
-
-// Mirrors the proactive scheduler's terminal-token list so we clean up
-// invalid tokens consistently across the codebase.
-const TERMINAL_TOKEN_ERRORS = new Set([
-  "messaging/registration-token-not-registered",
-  "messaging/invalid-argument",
-  "messaging/invalid-registration-token",
-  "messaging/mismatched-credential",
-  "messaging/sender-id-mismatch",
-]);
-
-/**
- * Reads the FCM token uploaded via `registerFcmToken`. Caller fetches once
- * per turn so the per-bubble loop doesn't issue redundant reads.
- */
-export async function readFcmToken(uid: string): Promise<string | undefined> {
-  try {
-    const snap = await getFirestore()
-      .doc(`users/${uid}/fcmTokens/main`)
-      .get();
-    return snap.data()?.token as string | undefined;
-  } catch (err) {
-    logger.warn("[push] chatBubble token read failed", {uid, err: String(err)});
-    return undefined;
-  }
-}
+import {deleteStaleFcmTokenIfTerminal} from "./fcmTokenManagement.js";
+import {truncateNotificationBody} from "./truncateNotificationBody.js";
 
 /**
  * Best-effort per-bubble notification when the iOS app is not foreground.
@@ -54,7 +24,7 @@ export async function sendChatBubblePush(
     text: string;
   }
 ): Promise<void> {
-  const body = truncateForNotification(args.text);
+  const body = truncateNotificationBody(args.text);
 
   try {
     await getMessaging().send({
@@ -89,25 +59,6 @@ export async function sendChatBubblePush(
       errCode,
       err: String(err),
     });
-
-    if (TERMINAL_TOKEN_ERRORS.has(errCode)) {
-      const db = getFirestore();
-      await Promise.all([
-        db.doc(`users/${uid}/fcmTokens/main`).delete(),
-        db.doc(`users/${uid}/lifeClock/main`)
-          .set({fcmToken: FieldValue.delete()}, {merge: true}),
-      ]).catch((cleanupErr) => {
-        logger.warn("[push] chatBubble token cleanup failed", {
-          uid,
-          cleanupErr: String(cleanupErr),
-        });
-      });
-    }
+    await deleteStaleFcmTokenIfTerminal(uid, errCode, "push chatBubble");
   }
-}
-
-function truncateForNotification(text: string): string {
-  const trimmed = text.trim();
-  if (trimmed.length <= NOTIFICATION_BODY_MAX) return trimmed;
-  return trimmed.slice(0, NOTIFICATION_BODY_MAX - 1).trimEnd() + "…";
 }

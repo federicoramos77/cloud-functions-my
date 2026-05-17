@@ -60,3 +60,44 @@ test("includes the date-recital rule", () => {
   const out = buildSystemPrompt(persona, [], [], 4, sameTzContext);
   assert.match(out, /Don't recite the date or time/);
 });
+
+test("overnight-gap session boundary emits the 'new moment' directive", () => {
+  // Madrid same tz. Last 2026-05-12 23:30 local (21:30Z). Now 2026-05-13
+  // 09:30 local (07:30Z). The minute count would have read as
+  // "earlier today" in the legacy path; the calendar-aware path should
+  // promote it to a boundary.
+  const out = buildSystemPrompt(persona, [], [], 4, {
+    personaTimezone: "Europe/Madrid",
+    userTimezone: "Europe/Madrid",
+    nowISO: "2026-05-13T07:30:00Z",
+    minutesSinceLastMessage: 600,
+    lastMessageISO: "2026-05-12T21:30:00Z",
+  });
+  assert.match(out, /Last time you texted: late last night/);
+  assert.match(out, /Treat this as a new moment in their day/);
+  assert.doesNotMatch(out, /Pick up naturally/);
+});
+
+test("short same-day gap keeps the 'pick up naturally' directive", () => {
+  const out = buildSystemPrompt(persona, [], [], 4, {
+    personaTimezone: "Europe/Madrid",
+    userTimezone: "Europe/Madrid",
+    nowISO: "2026-05-13T13:00:00Z",
+    minutesSinceLastMessage: 90,
+    lastMessageISO: "2026-05-13T11:30:00Z",
+  });
+  assert.match(out, /Last time you texted: a couple of hours ago. Pick up naturally/);
+  assert.doesNotMatch(out, /Treat this as a new moment/);
+});
+
+test("falls back to legacy bucket when lastMessageISO is absent", () => {
+  // No lastMessageISO → describeGap not called; legacy minute bucket
+  // drives the line. Keeps older callers working.
+  const out = buildSystemPrompt(persona, [], [], 4, {
+    personaTimezone: "Europe/Madrid",
+    userTimezone: "Europe/Madrid",
+    nowISO: "2026-05-13T13:00:00Z",
+    minutesSinceLastMessage: 60 * 24 * 3,
+  });
+  assert.match(out, /3 days ago. Pick up naturally/);
+});

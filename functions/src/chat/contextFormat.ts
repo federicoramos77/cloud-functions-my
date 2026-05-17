@@ -103,6 +103,100 @@ export function bucketMinutesSinceLastMessage(min: number): string | null {
   return "over a month ago";
 }
 
+/**
+ * Result of describing the gap between the user's last message and now. The
+ * `label` slots into the "Last time you texted: X" line; `isSessionBoundary`
+ * tells the prompt whether to add the "new session, don't continue the old
+ * topic seamlessly" directive (overnight gap, multi-day gap, or any gap that
+ * crosses a calendar date in the user's local timezone).
+ */
+export interface GapDescription {
+  label: string;
+  isSessionBoundary: boolean;
+}
+
+const SESSION_BOUNDARY_MIN_MIN = 6 * 60;
+
+/**
+ * Calendar-aware version of `bucketMinutesSinceLastMessage`. Crucially:
+ *
+ * - A 14-hour gap that spans a sleep cycle (last message late at night, now
+ *   the next morning) reads as "late last night" with a session boundary —
+ *   the model treats the user's new message as a fresh moment, not a
+ *   continuation of yesterday's thread.
+ * - A 14-hour gap within a single day (rare but possible: woke up 6am,
+ *   replied at 8pm) still trips the 6h boundary so the model doesn't
+ *   pretend the conversation never paused.
+ * - Sub-hour gaps return null (mid-flow noise).
+ */
+export function describeGap(
+  lastISO: string,
+  nowISO: string,
+  userTz: string
+): GapDescription | null {
+  const lastMs = new Date(lastISO).getTime();
+  const nowMs = new Date(nowISO).getTime();
+  const minutes = Math.max(0, Math.floor((nowMs - lastMs) / 60_000));
+  if (minutes < 60) return null;
+
+  const lastDate = localDateKey(lastISO, userTz);
+  const nowDate = localDateKey(nowISO, userTz);
+  const dayGap = daysBetweenDateKeys(lastDate, nowDate);
+
+  if (dayGap === 0) {
+    if (minutes < 180) return {label: "a couple of hours ago", isSessionBoundary: false};
+    // Same local day but > 6h apart — treat as boundary even though no
+    // calendar rollover occurred.
+    return {
+      label: "earlier today",
+      isSessionBoundary: minutes >= SESSION_BOUNDARY_MIN_MIN,
+    };
+  }
+
+  if (dayGap === 1) {
+    // Cross-day gap. Flavour the label by when the user last wrote: a
+    // "late last night" reply leans on the sleep-cycle reading; an
+    // "afternoon yesterday" gap is just a full day off.
+    const lastHour = localHour(lastISO, userTz);
+    let label = "yesterday";
+    if (lastHour >= 22 || lastHour < 5) label = "late last night";
+    else if (lastHour >= 18) label = "last night";
+    return {label, isSessionBoundary: true};
+  }
+
+  if (dayGap < 7) return {label: `${dayGap} days ago`, isSessionBoundary: true};
+  if (dayGap < 14) return {label: "a week ago", isSessionBoundary: true};
+  if (dayGap < 30) {
+    const weeks = Math.floor(dayGap / 7);
+    return {label: `${weeks} weeks ago`, isSessionBoundary: true};
+  }
+  return {label: "over a month ago", isSessionBoundary: true};
+}
+
+function localDateKey(iso: string, tz: string): string {
+  const fmt = new Intl.DateTimeFormat(FIXED_LOCALE, {
+    timeZone: tz,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  });
+  // Intl formats as "MM/DD/YYYY" for en-US; normalise to YYYY-MM-DD for
+  // calendar-arithmetic friendliness.
+  const parts = fmt.formatToParts(new Date(iso));
+  const y = parts.find((p) => p.type === "year")?.value ?? "0000";
+  const m = parts.find((p) => p.type === "month")?.value ?? "00";
+  const d = parts.find((p) => p.type === "day")?.value ?? "00";
+  return `${y}-${m}-${d}`;
+}
+
+function daysBetweenDateKeys(a: string, b: string): number {
+  // UTC parse is intentional — we just want the integer-day delta between
+  // two YYYY-MM-DD strings derived already in the target tz.
+  const aMs = Date.parse(`${a}T00:00:00Z`);
+  const bMs = Date.parse(`${b}T00:00:00Z`);
+  return Math.round((bMs - aMs) / 86_400_000);
+}
+
 function localHour(iso: string, tz: string): number {
   const fmt = new Intl.DateTimeFormat(FIXED_LOCALE, {
     timeZone: tz,

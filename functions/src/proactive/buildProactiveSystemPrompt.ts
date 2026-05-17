@@ -73,16 +73,27 @@ function archetypeDirective(
       ].join("\n");
     }
     return archetypeDirective("spontaneous", null);
-  case "photo-moment":
-    if (livedEvent) {
-      return [
-        "Reason for the message:",
-        `You're at/with: ${livedEvent.summary}.`,
-        "Write a short text that would naturally accompany a quick phone snapshot",
-        "(\"having coffee\", \"look at this view\"). Don't describe the photo —",
-        "let the image carry the visual.",
-      ].join("\n");
-    }
-    return archetypeDirective("spontaneous", null);
+  case "photo-moment": {
+    const setting = livedEvent ?
+      `You're at/with: ${livedEvent.summary}.` :
+      "You're somewhere in your day — pick a plausible everyday moment that " +
+      "fits your interests and personality.";
+    return [
+      "Reason for the message:",
+      setting,
+      "Write a short text (1-2 bubbles) that would naturally accompany a",
+      "quick phone snapshot (\"having coffee\", \"look at this view\"). Don't",
+      "describe the photo in the bubbles — let the image carry the visual.",
+      "",
+      "After the bubbles, on a final line by itself, output a one-line scene",
+      "description for the photo in the format:",
+      "[snap: <one short present-tense visual sentence: subject, setting, light, " +
+      "what's in frame>]",
+      "Example: [snap: at my kitchen window holding a steaming mug, soft morning " +
+      "light, plants on the sill]",
+      "The snap line is consumed by the photo generator and stripped from the",
+      "message — never reference it in the bubbles.",
+    ].join("\n");
+  }
   }
 }

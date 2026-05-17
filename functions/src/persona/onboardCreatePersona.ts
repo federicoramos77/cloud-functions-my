@@ -247,9 +247,10 @@ async function runOnboard(args: {
 
   // The iOS keychain restores the same Anonymous Auth uid across an
   // uninstall, so storage + persona-bound subcollections (lifeClock,
-  // proactivePings, usage) from a previous install can survive. Wipe them
-  // in parallel with generation; preserve `premium` + `fcmTokens` (mirrors
-  // deleteUserData) and `persona` (we just wrote the new doc to it).
+  // proactiveContext, proactiveResponses, usage) from a previous install
+  // can survive. Wipe them in parallel with generation; preserve `premium`
+  // + `fcmTokens` (mirrors deleteUserData) and `persona` (we just wrote
+  // the new doc to it).
   // Storage filenames under personas/{uid}/ are UUID-suffixed, so the
   // in-flight delete cannot race the new reference write.
   const cleanupPromise = deleteUserScopedAssets(uid, {

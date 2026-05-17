@@ -1,6 +1,6 @@
-import {getFirestore} from "firebase-admin/firestore";
 import {getMessaging} from "firebase-admin/messaging";
 import * as logger from "firebase-functions/logger";
+import {readFcmToken} from "./fcmTokenManagement.js";
 
 /**
  * Best-effort "your persona is ready" notification. Reads the FCM token the
@@ -16,15 +16,12 @@ export async function sendPersonaReadyPush(
   uid: string,
   displayName: string
 ): Promise<void> {
+  const token = await readFcmToken(uid);
+  if (!token) {
+    logger.info("[push] personaReady skipped: no token", {uid});
+    return;
+  }
   try {
-    const snap = await getFirestore()
-      .doc(`users/${uid}/fcmTokens/main`)
-      .get();
-    const token = snap.data()?.token as string | undefined;
-    if (!token) {
-      logger.info("[push] personaReady skipped: no token", {uid});
-      return;
-    }
     await getMessaging().send({
       token,
       notification: {

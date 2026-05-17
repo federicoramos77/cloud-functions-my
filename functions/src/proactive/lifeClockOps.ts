@@ -22,7 +22,6 @@ const SLEEP_START_HOUR = 23;
 export interface LifeClockMirrorFields {
   textingFrequency?: TextingFrequency;
   userTimeZone?: string;
-  fcmToken?: string | null;
   lastUserActivityAt?: Timestamp | FieldValue;
   unansweredFiresInRow?: number;
 }

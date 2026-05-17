@@ -1,41 +1,55 @@
 import {onSchedule} from "firebase-functions/v2/scheduler";
-import {getFirestore, Timestamp, FieldValue} from "firebase-admin/firestore";
-import {getMessaging} from "firebase-admin/messaging";
+import {getFirestore, Timestamp} from "firebase-admin/firestore";
 import * as logger from "firebase-functions/logger";
 import {randomUUID} from "node:crypto";
 import {fireProbability, pickArchetype} from "./probability.js";
-import {LifeClockDoc, ProactiveMood} from "./types.js";
+import {
+  LifeClockDoc,
+  ProactiveContextDoc,
+  ProactiveMood,
+  ProactiveResponseDoc,
+} from "./types.js";
 import {
   TICK_INTERVAL_MIN,
   currentLocalHour,
   nextRegularTick,
   nextTickAfterFire,
 } from "./lifeClockOps.js";
+import {readFcmToken} from "../push/fcmTokenManagement.js";
+import {sendProactivePush} from "../push/sendProactivePush.js";
+import {
+  generateProactiveBubbles,
+  OPENAI_API_KEY,
+  ProactiveGenerationError,
+} from "./generateProactiveBubbles.js";
+import {defineSecret} from "firebase-functions/params";
+import OpenAI from "openai";
+import {makeReplicateClient} from "../persona/personaImageGen.js";
+import {PersonaDoc} from "../persona/types.js";
+import {
+  generateProactivePhoto,
+  ProactivePhotoTooLargeError,
+} from "./generateProactivePhoto.js";
 
-const PING_TTL_MIN = 60;
-// FCM error codes that mean "this stored token will never deliver." Anything
-// else (server-unavailable, internal-error, quota) gets retried on the next
-// tick. `mismatched-credential` covers tokens minted against a different
-// Firebase project, which Google's API gateway returns as a 401 with the
-// generic "missing OAuth credential" wording — see
-// firebase-admin's `MessagingClientErrorCode`.
-const TERMINAL_TOKEN_ERRORS = new Set([
-  "messaging/registration-token-not-registered",
-  "messaging/invalid-argument",
-  "messaging/invalid-registration-token",
-  "messaging/mismatched-credential",
-  "messaging/sender-id-mismatch",
-]);
+const REPLICATE_API_TOKEN = defineSecret("REPLICATE_API_TOKEN");
+
+// Backstop for the unlikely case where the iOS listener never gets a
+// chance to delete a response doc (uninstalled, permission revoked,
+// suspended app forever). Real consumption is normally same-cycle, so
+// any TTL > a couple of days is plenty.
+const RESPONSE_TTL_DAYS = 7;
+
 // Bounded fan-out per cron run. Big enough that latency for thousands of
-// due users stays well inside the 540s timeout; small enough that we don't
-// flood Firestore with thousands of parallel writes.
+// due users stays well inside the 540s timeout; small enough that we
+// don't flood Firestore (or OpenAI) with thousands of parallel calls.
 const USER_EVAL_CONCURRENCY = 50;
 
 export const tickProactiveLifeClock = onSchedule(
   {
     region: "us-central1",
     schedule: `every ${TICK_INTERVAL_MIN} minutes`,
-    memory: "256MiB",
+    secrets: [OPENAI_API_KEY, REPLICATE_API_TOKEN],
+    memory: "512MiB",
     timeoutSeconds: 540,
   },
   async () => {
@@ -53,7 +67,12 @@ export const tickProactiveLifeClock = onSchedule(
       .get();
 
     let evaluated = 0;
-    let fired = 0;
+    let noFire = 0;
+    let noContext = 0;
+    let noToken = 0;
+    let generationFailed = 0;
+    let delivered = 0;
+    let pushFailed = 0;
     for (let i = 0; i < dueSnap.docs.length; i += USER_EVAL_CONCURRENCY) {
       const chunk = dueSnap.docs.slice(i, i + USER_EVAL_CONCURRENCY);
       const results = await Promise.allSettled(
@@ -62,7 +81,14 @@ export const tickProactiveLifeClock = onSchedule(
       results.forEach((r, idx) => {
         if (r.status === "fulfilled") {
           evaluated++;
-          if (r.value.fired) fired++;
+          switch (r.value.outcome) {
+          case "noFire": noFire++; break;
+          case "noContext": noContext++; break;
+          case "noToken": noToken++; break;
+          case "generationFailed": generationFailed++; break;
+          case "delivered": delivered++; break;
+          case "pushFailed": pushFailed++; break;
+          }
         } else {
           logger.warn("tickProactiveLifeClock: user eval failed", {
             uid: chunk[idx].ref.parent.parent?.id,
@@ -71,16 +97,33 @@ export const tickProactiveLifeClock = onSchedule(
         }
       });
     }
+    // due - evaluated = evaluation crashes (Promise.allSettled rejections).
+    // noFire = probability gate rejected.
+    // noContext / noToken / generationFailed = gate passed but couldn't
+    //   reach the user this cycle; slid forward without firing.
+    // delivered + pushFailed = response doc was written; iOS will
+    //   render it on the listener tick, regardless of push outcome.
     logger.info("tickProactiveLifeClock: done", {
       due: dueSnap.size,
       evaluated,
-      fired,
+      noFire,
+      noContext,
+      noToken,
+      generationFailed,
+      delivered,
+      pushFailed,
     });
   }
 );
 
 interface TickResult {
-  fired: boolean;
+  outcome:
+    | "noFire"
+    | "noContext"
+    | "noToken"
+    | "generationFailed"
+    | "delivered"
+    | "pushFailed";
 }
 
 async function evaluateLifeClockDoc(
@@ -88,21 +131,15 @@ async function evaluateLifeClockDoc(
   nowMs: number
 ): Promise<TickResult> {
   const uid = doc.ref.parent.parent?.id;
-  if (!uid) return {fired: false};
+  if (!uid) return {outcome: "noContext"};
 
   const lc = doc.data() as LifeClockDoc;
   const userTimeZone = lc.userTimeZone ?? "UTC";
+  const db = getFirestore();
   const slideForward = () => doc.ref.update({
     nextTickAt: Timestamp.fromMillis(nextRegularTick(nowMs, userTimeZone)),
     lastTickAt: Timestamp.fromMillis(nowMs),
   });
-
-  // No FCM token = can't deliver. Whoever registers a token next will
-  // mirror it back via mirrorToLifeClock.
-  if (!lc.fcmToken) {
-    await slideForward();
-    return {fired: false};
-  }
 
   const localHour = currentLocalHour(nowMs, userTimeZone);
   const minsSinceLastFire = lc.lastFireAt ?
@@ -121,61 +158,82 @@ async function evaluateLifeClockDoc(
 
   if (Math.random() >= p) {
     await slideForward();
-    return {fired: false};
+    return {outcome: "noFire"};
   }
 
-  // FIRE.
+  // Past the probability gate — only ~5–15% of due ticks get here.
+  // Context and token are independent reads; run them in parallel.
+  const contextRef = db.doc(`users/${uid}/proactiveContext/main`);
+  const [contextSnap, fcmToken] = await Promise.all([
+    contextRef.get(),
+    readFcmToken(uid),
+  ]);
+
+  const context = contextSnap.exists ?
+    (contextSnap.data() as ProactiveContextDoc | undefined) :
+    undefined;
+  if (!context) {
+    // iOS hasn't backgrounded since install, or the snapshot was
+    // TTL-swept. Either way we can't generate this cycle — slide forward
+    // and wait for the user to refresh on next backgrounding.
+    await slideForward();
+    return {outcome: "noContext"};
+  }
+
+  if (!fcmToken) {
+    await slideForward();
+    return {outcome: "noToken"};
+  }
+
   const archetype = pickArchetype();
   const pingId = randomUUID();
-  const db = getFirestore();
-  const pingRef = db.doc(`users/${uid}/proactivePings/${pingId}`);
-  await pingRef.set({
-    pingId,
-    archetype,
-    livedEventId: null, // Phase 4 pre-selects for archetypes that need a seed.
-    status: "queued",
-    createdAt: Timestamp.fromMillis(nowMs),
-    claimedAt: null,
-    deliveredAt: null,
-    expiresAt: Timestamp.fromMillis(nowMs + PING_TTL_MIN * 60_000),
-  });
 
+  let bubbles;
+  let imageHint;
   try {
-    await getMessaging().send({
-      token: lc.fcmToken,
-      data: {kind: "proactive", pingId},
-      apns: {
-        // Silent / background push: APNs delivers without alerting the
-        // user; the iOS app wakes via didReceiveRemoteNotification.
-        headers: {"apns-push-type": "background", "apns-priority": "5"},
-        payload: {aps: {"content-available": 1}},
-      },
+    const result = await generateProactiveBubbles({
+      persona: context.persona,
+      archetype,
+      // Phase 1 always passes null; Phase 4 will pre-select a livedEvent
+      // from lifeClock for archetype === "lived-experience".
+      livedEvent: null,
+      history: context.history,
+      memories: context.memories,
+      personaSelfFacts: context.personaSelfFacts,
+      uid,
     });
+    bubbles = result.bubbles;
+    imageHint = result.imageHint;
   } catch (err) {
-    const errCode = (err as {code?: string})?.code ?? "unknown";
-    logger.warn("tickProactiveLifeClock: FCM send failed", {uid, errCode, err: String(err)});
-
-    // Terminal token errors — the stored fcmToken will never recover. Clear
-    // it so subsequent ticks skip this user (the `!lc.fcmToken` guard above)
-    // until the iOS app re-registers via `registerFcmToken`. Without this,
-    // each broken UID burns three Firestore writes per cron run forever.
-    if (TERMINAL_TOKEN_ERRORS.has(errCode)) {
-      await Promise.all([
-        doc.ref.update({fcmToken: FieldValue.delete()}),
-        db.doc(`users/${uid}/fcmTokens/main`).delete(),
-      ]).catch((cleanupErr) => {
-        logger.warn("tickProactiveLifeClock: token cleanup failed", {
-          uid,
-          cleanupErr: String(cleanupErr),
-        });
-      });
-    }
-
-    await pingRef.update({status: "expired"}).catch(() => undefined);
+    const errMessage = err instanceof ProactiveGenerationError ?
+      err.message :
+      String(err);
+    logger.warn("tickProactiveLifeClock: generation failed", {
+      uid, pingId, err: errMessage,
+    });
     await slideForward();
-    return {fired: false};
+    return {outcome: "generationFailed"};
   }
 
+  // Persist the response doc BEFORE pushing. If APNs fails, iOS still
+  // picks it up on the next listener tick — the user never loses a
+  // message just because the push delivery misbehaves.
+  const responseRef = db.doc(`users/${uid}/proactiveResponses/${pingId}`);
+  const responseDoc: ProactiveResponseDoc = {
+    pingId,
+    archetype,
+    bubbles,
+    image: null,
+    createdAt: Timestamp.fromMillis(nowMs),
+    expiresAt: Timestamp.fromMillis(
+      nowMs + RESPONSE_TTL_DAYS * 24 * 60 * 60 * 1000
+    ),
+  };
+  await responseRef.set(responseDoc);
+
+  // The response exists from the user's perspective regardless of push
+  // delivery — update fire stats now so cooldown + restraint logic see
+  // an accurate lastFireAt + unansweredFiresInRow.
   await doc.ref.update({
     nextTickAt: Timestamp.fromMillis(nextTickAfterFire(nowMs, userTimeZone)),
     lastTickAt: Timestamp.fromMillis(nowMs),
@@ -183,6 +241,89 @@ async function evaluateLifeClockDoc(
     unansweredFiresInRow: (lc.unansweredFiresInRow ?? 0) + 1,
   });
 
-  logger.info("tickProactiveLifeClock: fired", {uid, pingId, archetype, p, localHour});
-  return {fired: true};
+  const pushOk = await sendProactivePush({
+    uid,
+    token: fcmToken,
+    personaName: context.persona.displayName,
+    pingId,
+    firstBubbleText: bubbles[0]?.text ?? "",
+  });
+
+  logger.info("tickProactiveLifeClock: fired", {
+    uid, pingId, archetype, p, localHour, pushOk,
+  });
+
+  // Image follow-up: only photo-moment with a non-null hint. Bubbles +
+  // push are already in flight, so failure here is non-fatal — the
+  // listener has already started routing the text. We `update()` the
+  // existing doc; iOS sees a `.modified` snapshot and appends the photo
+  // bubble to the same conversation.
+  if (imageHint) {
+    void generatePhotoForResponse({
+      uid,
+      pingId,
+      responseRef,
+      scene: imageHint.scene,
+      caption: imageHint.caption,
+      persona: context.persona,
+    });
+  }
+
+  return {outcome: pushOk ? "delivered" : "pushFailed"};
+}
+
+// Fire-and-forget photo follow-up. Reads the persona doc for the reference
+// image path, runs Replicate + sharp compression, and updates the response
+// doc with the inline image. All failure modes degrade silently to a text-
+// only ping (which is exactly the user-visible state right now). Awaited
+// by the cron only via `void` — we don't want a slow Replicate call to
+// extend the per-user evaluation window.
+async function generatePhotoForResponse(args: {
+  uid: string;
+  pingId: string;
+  responseRef: FirebaseFirestore.DocumentReference;
+  scene: string;
+  caption: string | null;
+  persona: ProactiveContextDoc["persona"];
+}): Promise<void> {
+  const {uid, pingId, responseRef, scene, caption, persona} = args;
+  try {
+    const db = getFirestore();
+    const personaSnap = await db.doc(`users/${uid}/persona/main`).get();
+    const personaDoc = personaSnap.data() as PersonaDoc | undefined;
+    if (!personaDoc?.referenceStoragePath) {
+      logger.warn("proactive photo: no persona reference; skipping", {
+        uid, pingId,
+      });
+      return;
+    }
+    const replicate = makeReplicateClient(REPLICATE_API_TOKEN.value());
+    const openai = new OpenAI({apiKey: OPENAI_API_KEY.value()});
+    const bytes = await generateProactivePhoto({
+      replicate,
+      openai,
+      persona,
+      referenceStoragePath: personaDoc.referenceStoragePath,
+      scene,
+      uid,
+    });
+    await responseRef.update({
+      image: {
+        base64Image: bytes.toString("base64"),
+        mimeType: "image/webp",
+        caption,
+      },
+    });
+    logger.info("proactive photo: attached", {uid, pingId});
+  } catch (err) {
+    if (err instanceof ProactivePhotoTooLargeError) {
+      logger.warn("proactive photo: over size cap, dropped", {
+        uid, pingId, bytes: err.bytes,
+      });
+      return;
+    }
+    logger.warn("proactive photo: failed", {
+      uid, pingId, err: String(err),
+    });
+  }
 }

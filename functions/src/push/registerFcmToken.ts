@@ -1,6 +1,5 @@
 import {onCall, HttpsError} from "firebase-functions/v2/https";
 import {getFirestore, FieldValue} from "firebase-admin/firestore";
-import {mirrorToLifeClock} from "../proactive/lifeClockOps.js";
 
 interface RegisterFcmTokenRequest {
   token: string;
@@ -46,17 +45,11 @@ export const registerFcmToken = onCall(
 
     const input = validate(request.data);
 
-    // fcmTokens doc remains the source of truth (carries appVersion + the
-    // updatedAt audit field); lifeClock mirror lets the proactive
-    // scheduler issue silent pushes without a follow-up read.
-    await Promise.all([
-      getFirestore().doc(`users/${uid}/fcmTokens/main`).set({
-        token: input.token,
-        appVersion: input.appVersion,
-        updatedAt: FieldValue.serverTimestamp(),
-      }, {merge: true}),
-      mirrorToLifeClock(uid, {fcmToken: input.token}),
-    ]);
+    await getFirestore().doc(`users/${uid}/fcmTokens/main`).set({
+      token: input.token,
+      appVersion: input.appVersion,
+      updatedAt: FieldValue.serverTimestamp(),
+    }, {merge: true});
 
     return {ok: true};
   }
