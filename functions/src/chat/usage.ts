@@ -42,25 +42,13 @@ export function isoTodayInZone(zone: string, instant: Date = new Date()): string
 }
 
 /**
- * Shape of the cached daily outfit stored on `users/{uid}/usage/main`.
- * Read + (re)written by `generateChatPhoto`.
- */
-export interface DailyOutfitCache {
-  date: string; // YYYY-MM-DD in persona's local timezone
-  description: string; // one sentence, ≤200 chars
-}
-
-/**
  * Outfit-bucket key used both as a Firestore field name on `usage/main`
  * and as the suffix of the Storage anchor object path. Mirrors the dress
  * codes from `classifyScene` plus a `"default"` bucket for scenes that
- * don't trigger any rule (everyday daily outfit).
+ * don't trigger any rule.
  *
- * Stored field: `outfitAnchors.{bucket} = "YYYY-MM-DD"`. When the cached
- * date matches the persona's local today, the Storage object at
- * `personas/{uid}/outfit-anchor-{bucket}.webp` is reused as a second
- * `inputImages` entry to gpt-image-2 so subsequent same-day, same-bucket
- * photos render the same clothes (not just the same outfit text).
+ * The persistence shape for each bucket lives on `users/{uid}/usage/main`
+ * as `outfitAnchors.{bucket}` and is described by `OutfitAnchorEntry`.
  */
 export type OutfitBucket =
   | "default"
@@ -69,3 +57,55 @@ export type OutfitBucket =
   | "swim"
   | "formal"
   | "sleep";
+
+/**
+ * Per-bucket outfit + anchor record. Stored at
+ * `users/{uid}/usage/main.outfitAnchors.{bucket}`.
+ *
+ * `savedAtMs` is the wall-clock time the Storage anchor was written, used
+ * to gate freshness against the bucket's TTL (see `OUTFIT_TTL_MS`). When
+ * fresh, both the cached `outfit` text AND the Storage object at
+ * `personas/{uid}/outfit-anchor-{bucket}.webp` are reused — so chat and
+ * proactive photos share a single outfit + visual reference per bucket.
+ *
+ * `outfit` is the text description used in the photo prompt. For scene
+ * buckets (gym/beach/…) this is a copy of `wardrobe.sceneOutfits[bucket]`
+ * and stays effectively constant; for the `default` bucket it's a freshly
+ * picked outfit (see `pickCurrentOutfit`) so the persona can "change
+ * clothes" a couple times a day.
+ */
+export interface OutfitAnchorEntry {
+  savedAtMs: number;
+  outfit: string;
+}
+
+/** Map persisted at `users/{uid}/usage/main.outfitAnchors`. Pre-TTL
+ *  date-string entries are silently treated as expired by `isAnchorFresh`. */
+export type OutfitAnchorMap = Partial<Record<OutfitBucket, OutfitAnchorEntry>>;
+
+/**
+ * TTL per bucket, in milliseconds. `default` is short so the persona's
+ * everyday clothes rotate through the day (morning vs afternoon vs
+ * evening). Scene buckets are longer because doing the same scene twice
+ * in a day (two gym sessions, two beach trips) should still look like
+ * the same gear.
+ */
+export const OUTFIT_TTL_MS: Record<OutfitBucket, number> = {
+  default: 4 * 60 * 60 * 1000,
+  gym: 24 * 60 * 60 * 1000,
+  beach: 24 * 60 * 60 * 1000,
+  swim: 24 * 60 * 60 * 1000,
+  formal: 24 * 60 * 60 * 1000,
+  sleep: 24 * 60 * 60 * 1000,
+};
+
+/** Pure: does the bucket entry still count as fresh at `nowMs`? */
+export function isAnchorFresh(
+  entry: OutfitAnchorEntry | undefined,
+  bucket: OutfitBucket,
+  nowMs: number
+): boolean {
+  if (!entry || typeof entry.savedAtMs !== "number") return false;
+  if (typeof entry.outfit !== "string" || !entry.outfit.trim()) return false;
+  return nowMs - entry.savedAtMs < OUTFIT_TTL_MS[bucket];
+}

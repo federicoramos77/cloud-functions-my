@@ -45,6 +45,15 @@ service cloud.firestore {
         allow read, delete: if request.auth != null && request.auth.uid == uid;
         allow create, update: if false;
       }
+
+      // Proactive response docs — written by the proactive cron, consumed
+      // by ProactiveResponseRepository (snapshot listener) which deletes
+      // each doc after persisting bubbles + optional inline image into
+      // local SwiftData.
+      match /proactiveResponses/{pingId} {
+        allow read, delete: if request.auth != null && request.auth.uid == uid;
+        allow create, update: if false;
+      }
     }
 
     match /{document=**} {

@@ -30,6 +30,16 @@ import {
   generateProactivePhoto,
   ProactivePhotoTooLargeError,
 } from "./generateProactivePhoto.js";
+import {
+  loadOrBackfillWardrobe,
+  resolvePhotoOutfit,
+} from "../chat/resolvePhotoOutfit.js";
+import {
+  OutfitAnchorEntry,
+  OutfitAnchorMap,
+  OutfitBucket,
+} from "../chat/usage.js";
+import {saveOutfitAnchor} from "../persona/personaReference.js";
 
 const REPLICATE_API_TOKEN = defineSecret("REPLICATE_API_TOKEN");
 
@@ -289,7 +299,11 @@ async function generatePhotoForResponse(args: {
   const {uid, pingId, responseRef, scene, caption, persona} = args;
   try {
     const db = getFirestore();
-    const personaSnap = await db.doc(`users/${uid}/persona/main`).get();
+    const usageRef = db.doc(`users/${uid}/usage/main`);
+    const [personaSnap, usageSnap] = await Promise.all([
+      db.doc(`users/${uid}/persona/main`).get(),
+      usageRef.get(),
+    ]);
     const personaDoc = personaSnap.data() as PersonaDoc | undefined;
     if (!personaDoc?.referenceStoragePath) {
       logger.warn("proactive photo: no persona reference; skipping", {
@@ -297,23 +311,75 @@ async function generatePhotoForResponse(args: {
       });
       return;
     }
+    const usageData = (usageSnap.data() ?? {}) as {
+      outfitAnchors?: OutfitAnchorMap;
+    };
+
     const replicate = makeReplicateClient(REPLICATE_API_TOKEN.value());
     const openai = new OpenAI({apiKey: OPENAI_API_KEY.value()});
+
+    const wardrobe = await loadOrBackfillWardrobe({uid, personaDoc, openai});
+    const resolved = await resolvePhotoOutfit({
+      uid,
+      openai,
+      personaDoc,
+      wardrobe,
+      scene,
+      nowMs: Date.now(),
+      outfitAnchors: usageData.outfitAnchors,
+    });
+
     const bytes = await generateProactivePhoto({
       replicate,
       openai,
       persona,
       referenceStoragePath: personaDoc.referenceStoragePath,
       scene,
+      outfit: resolved.outfit,
+      outfitAnchorURI: resolved.anchorURI,
       uid,
     });
-    await responseRef.update({
-      image: {
-        base64Image: bytes.toString("base64"),
-        mimeType: "image/webp",
-        caption,
-      },
-    });
+
+    // Save the anchor BEFORE updating the response doc so a successful
+    // save means the next chat selfie can reuse this anchor. Best-effort:
+    // a save failure degrades to "next photo regenerates from scratch",
+    // never blocks the photo we already have ready to ship.
+    let pendingAnchor: {bucket: OutfitBucket; entry: OutfitAnchorEntry} | null = null;
+    if (resolved.newAnchorEntry) {
+      try {
+        await saveOutfitAnchor({uid, bucket: resolved.bucket, bytes});
+        pendingAnchor = {bucket: resolved.bucket, entry: resolved.newAnchorEntry};
+        logger.info("proactive outfitAnchor: saved", {
+          uid, pingId, bucket: resolved.bucket,
+        });
+      } catch (err) {
+        logger.warn("proactive outfitAnchor: save failed", {
+          uid, pingId, bucket: resolved.bucket, err: String(err),
+        });
+      }
+    }
+
+    const usageWrite = pendingAnchor ?
+      usageRef.set(
+        {outfitAnchors: {[pendingAnchor.bucket]: pendingAnchor.entry}},
+        {merge: true},
+      ).catch((err) => {
+        logger.warn("proactive outfitAnchor: usage write failed", {
+          uid, pingId, err: String(err),
+        });
+      }) :
+      Promise.resolve();
+
+    await Promise.all([
+      responseRef.update({
+        image: {
+          base64Image: bytes.toString("base64"),
+          mimeType: "image/webp",
+          caption,
+        },
+      }),
+      usageWrite,
+    ]);
     logger.info("proactive photo: attached", {uid, pingId});
   } catch (err) {
     if (err instanceof ProactivePhotoTooLargeError) {

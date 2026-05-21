@@ -9,7 +9,6 @@ import {
   Gender,
   GENDERS,
   PersonaDoc,
-  PersonaWardrobe,
 } from "../persona/types.js";
 import {
   makeReplicateClient,
@@ -17,22 +16,22 @@ import {
   SensitiveContentError,
 } from "../persona/personaImageGen.js";
 import {
-  downloadOutfitAnchorAsDataURI,
   downloadPersonaReferenceAsDataURI,
-  outfitAnchorPath,
   saveOutfitAnchor,
 } from "../persona/personaReference.js";
 import {sanitizeChatScene} from "../persona/personaPromptSanitizer.js";
-import {buildChatPhotoPrompt, buildChatPhotoScenePrompt, classifyScene} from "./photoPrompt.js";
+import {buildChatPhotoPrompt, buildChatPhotoScenePrompt} from "./photoPrompt.js";
 import {
   DAILY_IMAGE_CAP,
-  DailyOutfitCache,
   isoToday,
-  isoTodayInZone,
+  OutfitAnchorEntry,
+  OutfitAnchorMap,
   OutfitBucket,
 } from "./usage.js";
-import {pickDailyOutfit} from "./dailyOutfit.js";
-import {generateWardrobe} from "../persona/generateWardrobe.js";
+import {
+  loadOrBackfillWardrobe,
+  resolvePhotoOutfit,
+} from "./resolvePhotoOutfit.js";
 
 const REPLICATE_API_TOKEN = defineSecret("REPLICATE_API_TOKEN");
 const OPENAI_API_KEY = defineSecret("OPENAI_API_KEY");
@@ -70,49 +69,6 @@ async function generateChatScenePhotoWithSanitizeRetry(args: {
       ...baseOpts,
       prompt: buildChatPhotoScenePrompt(persona, sanitizedScene),
     });
-  }
-}
-
-/**
- * Pulls the wardrobe off the persona doc. If it's missing (legacy
- * persona created before this field existed), generates one inline and
- * writes it back. On any backfill failure, returns `null` and the
- * caller skips the outfit override (degrading to today's default
- * photo behavior).
- */
-async function loadOrBackfillWardrobe(args: {
-  uid: string;
-  personaDoc: PersonaDoc;
-  openai: OpenAI;
-}): Promise<PersonaWardrobe | null> {
-  const {uid, personaDoc, openai} = args;
-  if (personaDoc.wardrobe) return personaDoc.wardrobe;
-
-  try {
-    const wardrobe = await generateWardrobe({
-      input: {
-        displayName: personaDoc.displayName,
-        relationship: personaDoc.relationship,
-        age: personaDoc.age,
-        gender: personaDoc.gender,
-        personalityTraits: personaDoc.personalityTraits,
-        interests: personaDoc.interests,
-        textingStyle: personaDoc.textingStyle,
-        textingFrequency: personaDoc.textingFrequency,
-        appearancePrompt: personaDoc.appearancePrompt,
-        userTimezone: personaDoc.timezone ?? "UTC",
-      },
-      uid,
-      openai,
-    });
-    await getFirestore()
-      .doc(`users/${uid}/persona/main`)
-      .set({wardrobe}, {merge: true});
-    logger.info("wardrobeBackfill: complete", {uid});
-    return wardrobe;
-  } catch (err) {
-    logger.warn("wardrobeBackfill: failed", {uid, err: String(err)});
-    return null;
   }
 }
 
@@ -228,11 +184,7 @@ export const generateChatPhoto = onCall<unknown, Promise<GenerateChatPhotoRespon
     const usageData = (usageSnap.data() ?? {}) as {
       dailyImages?: Record<string, number>;
       recentImageIntents?: string[];
-      dailyOutfit?: DailyOutfitCache;
-      // bucket → "YYYY-MM-DD" of the last successful save of that bucket's
-      // outfit-anchor object in Storage. Anchor is fresh when this matches
-      // the persona's local today.
-      outfitAnchors?: Partial<Record<OutfitBucket, string>>;
+      outfitAnchors?: OutfitAnchorMap;
     };
     const imagesToday = usageData.dailyImages?.[today] ?? 0;
     const recent = usageData.recentImageIntents ?? [];
@@ -255,9 +207,7 @@ export const generateChatPhoto = onCall<unknown, Promise<GenerateChatPhotoRespon
       const openai = new OpenAI({apiKey: OPENAI_API_KEY.value()});
 
       let bytes: Buffer;
-      let pendingDailyOutfit: DailyOutfitCache | undefined = undefined;
-      let pendingAnchorBucket: OutfitBucket | null = null;
-      let pendingAnchorDate: string | null = null;
+      let pendingAnchor: {bucket: OutfitBucket; entry: OutfitAnchorEntry} | null = null;
       if (framing === "selfie") {
         const personaSnap = await getFirestore()
           .doc(`users/${uid}/persona/main`)
@@ -272,61 +222,41 @@ export const generateChatPhoto = onCall<unknown, Promise<GenerateChatPhotoRespon
           downloadPersonaReferenceAsDataURI(personaDoc.referenceStoragePath),
           loadOrBackfillWardrobe({uid, personaDoc, openai}),
         ]);
-        const personaToday = isoTodayInZone(personaDoc.timezone ?? "UTC");
-        const sceneCode = classifyScene(scene);
-        let resolvedOutfit = "casual everyday clothes"; // degraded fallback
-        if (wardrobe) {
-          if (sceneCode) {
-            resolvedOutfit = wardrobe.sceneOutfits[sceneCode] || "casual everyday clothes";
-          } else if (usageData.dailyOutfit?.date === personaToday) {
-            resolvedOutfit = usageData.dailyOutfit.description;
-            logger.info("dailyOutfit: cache hit", {uid, personaToday});
-          } else {
-            resolvedOutfit = await pickDailyOutfit({
-              openai, wardrobe, personaToday, uid,
-            });
-            pendingDailyOutfit = {date: personaToday, description: resolvedOutfit};
-          }
-        }
-
-        // Outfit anchor: a prior chat photo from earlier today in the same
-        // bucket. Same outfit text → very different rendered clothes call
-        // to call without this; with it, gpt-image-2 gets a literal visual
-        // example to match against. See buildChatPhotoPrompt's two-image
-        // branch for how the model is told which image controls what.
-        const bucket: OutfitBucket = sceneCode ?? "default";
-        const anchorFresh = usageData.outfitAnchors?.[bucket] === personaToday;
-        const anchorURI = anchorFresh ?
-          await downloadOutfitAnchorAsDataURI(outfitAnchorPath(uid, bucket)) :
-          null;
-        if (anchorFresh && anchorURI) {
-          logger.info("outfitAnchor: hit", {uid, bucket, personaToday});
-        }
+        const resolved = await resolvePhotoOutfit({
+          uid,
+          openai,
+          personaDoc,
+          wardrobe,
+          scene,
+          nowMs: Date.now(),
+          outfitAnchors: usageData.outfitAnchors,
+        });
 
         bytes = await generateChatPhotoWithSanitizeRetry({
           replicate,
           openai,
           persona,
           scene,
-          outfit: resolvedOutfit,
+          outfit: resolved.outfit,
           referenceURI,
-          outfitAnchorURI: anchorURI,
+          outfitAnchorURI: resolved.anchorURI,
           uid,
         });
 
-        // If we didn't have a fresh anchor for this bucket, this rendered
-        // photo BECOMES the anchor for the rest of today. We upload first
-        // (so subsequent reads see the new bytes) then record the date in
-        // the usage doc below. Failures don't block delivery — worst case
-        // the next photo just generates without an anchor.
-        if (!anchorURI) {
+        // No fresh anchor → this rendered photo BECOMES the anchor for
+        // the rest of the TTL window. Upload bytes first so subsequent
+        // reads see them; stage the usage update for the write below.
+        // Best-effort: a save failure means the next photo regenerates
+        // from scratch — never blocks delivery.
+        if (resolved.newAnchorEntry) {
           try {
-            await saveOutfitAnchor({uid, bucket, bytes});
-            pendingAnchorBucket = bucket;
-            pendingAnchorDate = personaToday;
-            logger.info("outfitAnchor: saved", {uid, bucket, personaToday});
+            await saveOutfitAnchor({uid, bucket: resolved.bucket, bytes});
+            pendingAnchor = {bucket: resolved.bucket, entry: resolved.newAnchorEntry};
+            logger.info("outfitAnchor: saved", {uid, bucket: resolved.bucket});
           } catch (err) {
-            logger.warn("outfitAnchor: save failed", {uid, bucket, err: String(err)});
+            logger.warn("outfitAnchor: save failed", {
+              uid, bucket: resolved.bucket, err: String(err),
+            });
           }
         }
       } else {
@@ -345,13 +275,10 @@ export const generateChatPhoto = onCall<unknown, Promise<GenerateChatPhotoRespon
           dailyImages: {[today]: FieldValue.increment(1)},
           recentImageIntents: newRing,
         };
-        if (pendingDailyOutfit) {
-          usagePayload.dailyOutfit = pendingDailyOutfit;
-        }
-        if (pendingAnchorBucket && pendingAnchorDate) {
-          // Single-bucket merge: only this bucket's date is overwritten;
+        if (pendingAnchor) {
+          // Single-bucket merge: only this bucket's entry is overwritten;
           // other buckets in the map are untouched by `merge: true`.
-          usagePayload.outfitAnchors = {[pendingAnchorBucket]: pendingAnchorDate};
+          usagePayload.outfitAnchors = {[pendingAnchor.bucket]: pendingAnchor.entry};
         }
         await Promise.all([
           usageRef.set(usagePayload, {merge: true}),

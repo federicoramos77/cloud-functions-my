@@ -37,6 +37,14 @@ export interface GenerateProactivePhotoArgs {
    *  reference means no identity lock, which produces a stranger. */
   referenceStoragePath: string;
   scene: string;
+  /** Outfit text fed into the prompt's "Outfit (today): …" line. Resolved
+   *  by `resolvePhotoOutfit` so a proactive ping and a chat selfie taken
+   *  inside the same TTL window render the same clothes. */
+  outfit: string;
+  /** Optional same-bucket anchor image (data URI). When provided, the
+   *  prompt switches to the two-reference variant so gpt-image-2 matches
+   *  the prior photo's clothing visually as well as via the outfit text. */
+  outfitAnchorURI: string | null;
   uid: string;
 }
 
@@ -45,10 +53,10 @@ export interface GenerateProactivePhotoArgs {
  * compresses it to webp at ~720px wide, and returns the bytes ready to
  * inline into the response doc.
  *
- * Reuses the chat callable's prompt builder (`buildChatPhotoPrompt`) but
- * skips the outfit-anchor and daily-outfit machinery — proactive pings
- * are spaced hours apart, so cross-photo outfit continuity matters less
- * than keeping the cron's hot path narrow.
+ * Reuses the chat callable's prompt builder + outfit-anchor flow so a
+ * proactive ping at 10am and a chat selfie at 11am render the same
+ * clothes (continuity), then the persona "changes" once the bucket's
+ * TTL elapses (variety across the day and across days).
  *
  * Throws `ProactivePhotoTooLargeError` if the compressed bytes still
  * exceed `PROACTIVE_PHOTO_MAX_BYTES`. Throws `SensitiveContentError`
@@ -58,15 +66,22 @@ export interface GenerateProactivePhotoArgs {
 export async function generateProactivePhoto(
   args: GenerateProactivePhotoArgs
 ): Promise<Buffer> {
-  const {replicate, openai, persona, referenceStoragePath, scene, uid} = args;
+  const {
+    replicate, openai, persona, referenceStoragePath,
+    scene, outfit, outfitAnchorURI, uid,
+  } = args;
 
   const referenceURI = await downloadPersonaReferenceAsDataURI(
     referenceStoragePath
   );
+  const inputImages = outfitAnchorURI ?
+    [referenceURI, outfitAnchorURI] :
+    [referenceURI];
+  const hasAnchor = outfitAnchorURI !== null;
   const baseOpts = {
     aspectRatio: "2:3" as const,
     quality: "low" as const,
-    inputImages: [referenceURI],
+    inputImages,
     uid,
   };
 
@@ -77,7 +92,7 @@ export async function generateProactivePhoto(
   try {
     rawBytes = await runReplicateImage(replicate, {
       ...baseOpts,
-      prompt: buildChatPhotoPrompt(persona, scene, "casual everyday clothes", false),
+      prompt: buildChatPhotoPrompt(persona, scene, outfit, hasAnchor),
     });
   } catch (err) {
     if (!(err instanceof SensitiveContentError)) throw err;
@@ -89,7 +104,7 @@ export async function generateProactivePhoto(
     });
     rawBytes = await runReplicateImage(replicate, {
       ...baseOpts,
-      prompt: buildChatPhotoPrompt(persona, sanitizedScene, "casual everyday clothes", false),
+      prompt: buildChatPhotoPrompt(persona, sanitizedScene, outfit, hasAnchor),
     });
   }
 

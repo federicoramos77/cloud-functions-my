@@ -42,10 +42,11 @@ export function formatTimeOfDay(iso: string, tz: string): string {
 }
 
 /**
- * Eight day-part buckets keyed off the local hour in the given timezone.
+ * Eight day-part buckets keyed off a 0–23 local hour. Shared between the
+ * persona system prompt (`dayPart`) and the outfit picker so the model
+ * sees the same vocabulary across both surfaces.
  */
-export function dayPart(iso: string, tz: string): string {
-  const hour = localHour(iso, tz);
+export function dayPartFromHour(hour: number): string {
   if (hour < 5) return "late night";
   if (hour < 8) return "early morning";
   if (hour < 11) return "morning";
@@ -54,6 +55,10 @@ export function dayPart(iso: string, tz: string): string {
   if (hour < 21) return "evening";
   if (hour < 24) return "late evening";
   return "late night";
+}
+
+export function dayPart(iso: string, tz: string): string {
+  return dayPartFromHour(localHour(iso, tz));
 }
 
 const HOLIDAYS: Record<string, string> = {
