@@ -144,10 +144,36 @@ export interface ChatResponseDocBubble {
 }
 
 /**
+ * Inline image payload attached to a chat response by the chat callable's
+ * follow-up photo pass. Bytes ride inside the response doc rather than via
+ * Storage (privacy posture: chat-time images stay on-device once delivered),
+ * compressed to webp ~720px wide to stay well under Firestore's 1MB cap.
+ */
+export interface ChatResponseDocImage {
+  /** Compressed image bytes as base64. */
+  base64Image: string;
+  /** Always "image/webp" today; carried explicitly for forward compat. */
+  mimeType: string;
+  /** Echoes `photoIntent.id` — clients key the assistant photo bubble off it. */
+  intentId: string;
+  /** Framing the persona requested (replayed on regenerate). */
+  framing: "selfie" | "pov";
+  /** Scene description the persona "described" when sending the photo,
+   *  echoed back so the iOS client can persist it on the local message. */
+  scene: string;
+}
+
+/**
  * Wire shape of `users/{uid}/chatResponses/{responseId}`. Created by the
  * `chat` callable, populated bubble-by-bubble, marked `done`, and deleted
- * by the iOS client once all bubbles have been persisted to SwiftData.
- * `expiresAt` is a TTL backstop for force-kill / network-drop cases.
+ * by the iOS client once all bubbles + (optionally) the photo have been
+ * persisted to SwiftData. `expiresAt` is a TTL backstop for force-kill /
+ * network-drop cases.
+ *
+ * For a turn with `photoIntent` set, `status: done` means *the bubbles* are
+ * done. The image arrives in a follow-up `.update()` that sets `image: {...}`
+ * (success) or `imageFailed: true` (give up). iOS waits for one of those
+ * before declaring the turn complete and deleting the doc.
  */
 export interface ChatResponseDoc {
   responseId: string;
@@ -155,21 +181,16 @@ export interface ChatResponseDoc {
   status: ChatResponseStatus;
   bubbles: ChatResponseDocBubble[];
   photoIntent?: ChatPhotoIntent;
+  /** Populated by the chat callable's follow-up photo pass when generation
+   *  succeeded. Absent (or null) while generation is in flight. */
+  image?: ChatResponseDocImage | null;
+  /** Set to true when generation gave up (model error, oversize, sensitive
+   *  content). iOS surfaces this as `.photoFailed` so the turn doesn't
+   *  hang forever waiting on an image that will never land. */
+  imageFailed?: boolean;
   userFactCandidates: ChatUserFactCandidate[];
   selfFactCandidates: ChatSelfFactCandidate[];
   errorCode?: string;
   errorMessage?: string;
 }
 
-export interface GenerateChatPhotoRequest {
-  scene: string;
-  persona: PersonaContext;
-  framing: PhotoFraming;
-}
-
-export interface GenerateChatPhotoResponse {
-  ok: boolean;
-  base64Image?: string;
-  mimeType?: string;
-  errorCode?: string;
-}

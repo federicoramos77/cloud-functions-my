@@ -31,10 +31,18 @@ import {
 } from "../persona/types.js";
 import {resolvePersonaTimezone} from "../persona/resolveTimezone.js";
 import {extractPhotoIntent, PhotoFraming} from "./photoPrompt.js";
-import {DAILY_IMAGE_CAP, DAILY_MESSAGE_CAP, isoToday} from "./usage.js";
+import {
+  DAILY_IMAGE_CAP,
+  DAILY_MESSAGE_CAP,
+  isoToday,
+  OutfitAnchorMap,
+} from "./usage.js";
 import {sendChatBubblePush} from "../push/sendChatBubblePush.js";
 import {readFcmToken} from "../push/fcmTokenManagement.js";
+import {makeReplicateClient} from "../persona/personaImageGen.js";
+import {attachChatPhoto} from "./chatPhotoAttach.js";
 const OPENAI_API_KEY = defineSecret("OPENAI_API_KEY");
+const REPLICATE_API_TOKEN = defineSecret("REPLICATE_API_TOKEN");
 const OPENAI_MODEL = "gpt-5.4";
 // Cap the rolling history we feed the model — older context gets truncated
 // from the front. The client may send more, but we only forward the tail.
@@ -201,10 +209,11 @@ function validate(raw: unknown): ChatRequest {
 export const chat = onCall<unknown, Promise<ChatResponse>>(
   {
     region: "us-central1",
-    secrets: [OPENAI_API_KEY],
-    // Server now paces bubbles end-to-end — base case ~5s LLM + up to 4×8s
-    // bubble delays + push round-trips. 600s mirrors the persona-image
-    // callable budget and gives generous headroom for cold starts.
+    secrets: [OPENAI_API_KEY, REPLICATE_API_TOKEN],
+    // Server now paces bubbles end-to-end *and* runs the optional photo
+    // follow-up inline (so the bytes land on the response doc and survive
+    // client backgrounding). Base case ~5s LLM + up to 4×8s bubble delays
+    // + 10-30s photo gen + push round-trips. 600s gives generous headroom.
     timeoutSeconds: 600,
     memory: "512MiB",
   },
@@ -452,9 +461,16 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
       }
     }
 
+    // Daily image cap is enforced in the system prompt directive, but a
+    // model that ignores it would otherwise burn a generation we can't ship.
+    // Backstop here: drop the photoIntent silently if we're over the cap.
+    const willGenerateImage = !!photoScene && imagesToday < DAILY_IMAGE_CAP;
+
     // Final write — bubbles + facts + optional photo intent + done. The
-    // client observes `done`, persists everything to SwiftData, then
-    // deletes the doc.
+    // client observes `done`, persists bubbles to SwiftData. When
+    // photoIntent is set, the doc carries `image: null` so the iOS
+    // listener knows to keep waiting for the follow-up `.update()` that
+    // writes `image: {...}` (or `imageFailed: true`).
     const finalUpdate: Record<string, unknown> = {
       status: "done",
       bubbles: deliveredBubbles,
@@ -462,13 +478,14 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
       selfFactCandidates: parsed.selfFactCandidates,
     };
     let photoIntentId: string | null = null;
-    if (photoScene) {
+    if (willGenerateImage && photoScene) {
       photoIntentId = randomUUID();
       finalUpdate.photoIntent = {
         id: photoIntentId,
         scene: photoScene,
         framing,
       };
+      finalUpdate.image = null;
     }
     await responseRef.update(finalUpdate);
 
@@ -486,6 +503,33 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
           text: framing === "pov" ? "📷 Photo" : "📷 Selfie",
         });
       }
+    }
+
+    // Photo generation runs server-side, inline. Bytes are written to
+    // `chatResponses/{responseId}.image` so iOS picks them up via the
+    // existing snapshot listener even when the app is backgrounded — the
+    // legacy HTTPS-callable path lost the bytes if the client connection
+    // dropped mid-call. Awaited so the function instance lives until the
+    // write commits; Cloud Functions v2 doesn't guarantee execution after
+    // the response is sent, so fire-and-forget would be unsafe here.
+    if (willGenerateImage && photoIntentId && photoScene && personaDoc) {
+      const replicate = makeReplicateClient(REPLICATE_API_TOKEN.value());
+      const usageImagePayload = (usageSnap.data() ?? {}) as {
+        outfitAnchors?: OutfitAnchorMap;
+      };
+      await attachChatPhoto({
+        uid,
+        responseRef,
+        usageRef,
+        usageData: usageImagePayload,
+        personaDoc,
+        persona: input.persona,
+        intentId: photoIntentId,
+        scene: photoScene,
+        framing,
+        openai: getOpenAI(),
+        replicate,
+      });
     }
 
     // Bump per-day message counter + lifetime total, stamp lastInteractionAt

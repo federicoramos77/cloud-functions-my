@@ -7,7 +7,6 @@ setGlobalOptions({maxInstances: 10});
 export {onboardCreatePersona} from "./persona/onboardCreatePersona.js";
 export {regeneratePersonaImages} from "./persona/regeneratePersonaImages.js";
 export {chat} from "./chat/chat.js";
-export {generateChatPhoto} from "./chat/generateChatPhoto.js";
 export {moderate} from "./moderation/moderate.js";
 export {registerFcmToken} from "./push/registerFcmToken.js";
 export {setUserTimeZone} from "./proactive/setUserTimeZone.js";
