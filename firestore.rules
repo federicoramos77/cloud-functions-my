@@ -5,12 +5,24 @@ service cloud.firestore {
 
     // The user's own scoped tree. The persona doc is written server-side via
     // the `onboardCreatePersona` callable; the credits doc on `users/{uid}` is
-    // managed by PersonalFirebase.AnonymousAuthManager.
+    // managed by PersonalFirebase.AnonymousAuthManager. The server (Admin SDK)
+    // also merges lifetime counters (`personasCreated`, `lastPersonaCreatedAt`)
+    // onto this doc — the update rule scopes to the diff so client writes only
+    // touch `credits` without rejecting because of server-managed siblings.
     match /users/{uid} {
       allow read: if request.auth != null && request.auth.uid == uid;
-      allow create, update: if request.auth != null
+      allow create: if request.auth != null
         && request.auth.uid == uid
-        && request.resource.data.keys().hasOnly(['credits']);
+        && request.resource.data.keys().hasOnly(['credits'])
+        && request.resource.data.credits is int
+        && request.resource.data.credits >= 0
+        && request.resource.data.credits <= 100;
+      allow update: if request.auth != null
+        && request.auth.uid == uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['credits'])
+        && request.resource.data.credits is int
+        && request.resource.data.credits >= 0
+        && request.resource.data.credits <= resource.data.credits;
       allow delete: if false;
 
       // Persona document — read-only from client. All writes happen via
@@ -34,9 +46,16 @@ service cloud.firestore {
       }
 
       // Presence flag — written by iOS on scenePhase transitions, read by the
-      // `chat` callable to decide whether to send per-bubble pushes.
-      match /presence/{doc} {
-        allow read, write: if request.auth != null && request.auth.uid == uid;
+      // `chat` callable to decide whether to send per-bubble pushes. Locked to
+      // the known doc id and shape so a malicious client can't spoof a stale
+      // foreground state to suppress (or force) pushes.
+      match /presence/main {
+        allow read: if request.auth != null && request.auth.uid == uid;
+        allow write: if request.auth != null
+          && request.auth.uid == uid
+          && request.resource.data.keys().hasOnly(['inForeground', 'updatedAt'])
+          && request.resource.data.inForeground is bool
+          && request.resource.data.updatedAt == request.time;
       }
 
       // Per-turn response docs — server creates and populates; client reads
