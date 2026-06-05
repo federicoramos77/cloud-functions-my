@@ -127,7 +127,7 @@ async function generateReferenceWithSanitizeRetry(args: {
     return await runReplicateImage(replicate, {
       prompt: buildReferencePrompt(input),
       aspectRatio: "3:2",
-      quality: "high",
+      quality: "medium",
       uid,
     });
   } catch (err) {
@@ -148,7 +148,7 @@ async function generateReferenceWithSanitizeRetry(args: {
     return await runReplicateImage(replicate, {
       prompt: buildReferencePrompt(retryInput),
       aspectRatio: "3:2",
-      quality: "high",
+      quality: "medium",
       uid,
     });
   }
@@ -158,8 +158,8 @@ export const onboardCreatePersona = onCall(
   {
     region: "us-central1",
     secrets: [REPLICATE_API_TOKEN, OPENAI_API_KEY],
-    // 10 min — reference (high quality) runs first; headshot + full body
-    // (medium) run in parallel after. Client timeout in
+    // 10 min — reference (medium quality) runs first; headshot + full body
+    // (low) run in parallel after. Client timeout in
     // FirebasePersonaBackend.callOnMain must be ≥ this value.
     timeoutSeconds: 600,
     memory: "1GiB",
@@ -261,9 +261,9 @@ async function runOnboard(args: {
   const replicate = makeReplicateClient(REPLICATE_API_TOKEN.value());
   const openai = new OpenAI({apiKey: OPENAI_API_KEY.value()});
 
-  // 1) Reference sheet (slowest single Replicate call, ~30s) runs in
-  //    parallel with backstory generation (one OpenAI call, ~5s) so the
-  //    text generation hides under the image's wall-clock cost.
+  // 1) Reference sheet (slowest single Replicate call, ~45s at medium) runs
+  //    in parallel with backstory + wardrobe generation (OpenAI calls,
+  //    ~5–15s) so the text generation hides under the image's wall-clock cost.
   logger.info("onboardCreatePersona: generating reference + backstory + wardrobe", {uid});
   const [referenceBytes, backstory, wardrobe] = await Promise.all([
     generateReferenceWithSanitizeRetry({replicate, openai, input, uid}),
@@ -305,7 +305,7 @@ async function runOnboard(args: {
     runReplicateImage(replicate, {
       prompt: buildHeadshotPrompt(input),
       aspectRatio: "1:1",
-      quality: "medium",
+      quality: "low",
       inputImages: [referenceInputURI],
       uid,
     }).then((bytes) =>
@@ -314,7 +314,7 @@ async function runOnboard(args: {
     runReplicateImage(replicate, {
       prompt: buildFullBodyPrompt(input),
       aspectRatio: "2:3",
-      quality: "medium",
+      quality: "low",
       inputImages: [referenceInputURI],
       uid,
     }).then((bytes) =>

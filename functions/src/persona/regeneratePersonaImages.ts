@@ -28,7 +28,7 @@ export const regeneratePersonaImages = onCall(
   {
     region: "us-central1",
     secrets: [REPLICATE_API_TOKEN],
-    // Two medium-quality gpt-image-2 runs in parallel; ceiling kept high
+    // Two low-quality gpt-image-2 runs in parallel; ceiling kept high
     // for cold starts.
     timeoutSeconds: 600,
     memory: "1GiB",
@@ -87,14 +87,14 @@ export const regeneratePersonaImages = onCall(
         runReplicateImage(replicate, {
           prompt: buildHeadshotPrompt(persona),
           aspectRatio: "1:1",
-          quality: "medium",
+          quality: "low",
           inputImages: [referenceInputURI],
           uid,
         }),
         runReplicateImage(replicate, {
           prompt: buildFullBodyPrompt(persona),
           aspectRatio: "2:3",
-          quality: "medium",
+          quality: "low",
           inputImages: [referenceInputURI],
           uid,
         }),
