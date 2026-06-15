@@ -10,6 +10,13 @@ service firebase.storage {
       allow write: if false;
     }
 
+    // Shared preset-persona images. Public-read to any signed-in user;
+    // writes only via the Admin SDK (seedPresets).
+    match /presets/{allPaths=**} {
+      allow read: if request.auth != null;
+      allow write: if false;
+    }
+
     match /{allPaths=**} {
       allow read, write: if false;
     }

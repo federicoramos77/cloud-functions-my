@@ -75,6 +75,13 @@ service cloud.firestore {
       }
     }
 
+    // Curated preset-persona catalog. Public-read to any signed-in user
+    // (shared across all users); writes only via the Admin SDK (seedPresets).
+    match /presetPersonas/{presetId} {
+      allow read: if request.auth != null;
+      allow write: if false;
+    }
+
     match /{document=**} {
       allow read, write: if false;
     }

@@ -311,3 +311,25 @@ describe("unauthenticated", () => {
     );
   });
 });
+
+describe("presetPersonas — public catalog", () => {
+  test("any signed-in user can read a preset", async () => {
+    await admin((db) =>
+      setDoc(doc(db, "presetPersonas", "mei-lin"), {displayName: "Mei Lin"})
+    );
+    await assertSucceeds(getDoc(doc(as(OWNER), "presetPersonas", "mei-lin")));
+  });
+
+  test("a different signed-in user can also read it (shared, not per-uid)", async () => {
+    await admin((db) =>
+      setDoc(doc(db, "presetPersonas", "marcus"), {displayName: "Marcus"})
+    );
+    await assertSucceeds(getDoc(doc(as(STRANGER), "presetPersonas", "marcus")));
+  });
+
+  test("clients cannot write a preset", async () => {
+    await assertFails(
+      setDoc(doc(as(OWNER), "presetPersonas", "mei-lin"), {displayName: "x"})
+    );
+  });
+});
