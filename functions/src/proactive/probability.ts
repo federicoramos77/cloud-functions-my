@@ -21,6 +21,11 @@ const MOOD_MULTIPLIER: Record<ProactiveMood, number> = {
 
 export const HARD_COOLDOWN_MIN = 30;
 
+// The persona goes fully silent after this many consecutive unanswered
+// proactive fires, resuming only when the user replies (which resets the
+// counter via the chat callable). Don't spam someone who's ignoring you.
+export const MAX_UNANSWERED_FIRES = 5;
+
 export interface FireProbInput {
   textingFrequency: string;
   localHour: number;
@@ -58,9 +63,11 @@ export function cooldown(minsSinceLastFire: number): number {
 }
 
 // Persona "respects the silence" — escalating restraint when the user
-// hasn't replied to recent proactive messages. Reset by the chat callable
-// on every successful user turn.
+// hasn't replied to recent proactive messages, ending in a hard stop at
+// MAX_UNANSWERED_FIRES. Reset by the chat callable on every successful user
+// turn.
 export function restraint(unansweredInRow: number): number {
+  if (unansweredInRow >= MAX_UNANSWERED_FIRES) return 0.0; // hard stop
   if (unansweredInRow >= 2) return 0.15;
   if (unansweredInRow === 1) return 0.6;
   return 1.0;
