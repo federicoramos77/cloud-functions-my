@@ -2,7 +2,7 @@ import {test} from "node:test";
 import assert from "node:assert/strict";
 import {randomUUID} from "node:crypto";
 import {initializeApp} from "firebase-admin/app";
-import {getFirestore} from "firebase-admin/firestore";
+import {getFirestore, Timestamp} from "firebase-admin/firestore";
 import {getStorage} from "firebase-admin/storage";
 import {preparePersonaReplacementCleanup} from "./personaReplacementCleanup.js";
 import {
@@ -25,7 +25,77 @@ async function withUser(body: (uid: string) => Promise<void>): Promise<void> {
   }
 }
 
-test("concurrent requests admit only one; success blocks all future creates", {skip: !emulated}, async () => {
+test("subscriber can create through ten successes this month; downgrade does not grant another free creation", {skip: !emulated}, async () => {
+  await withUser(async (uid) => {
+    const user = getFirestore().doc(`users/${uid}`);
+    const premium = user.collection("premium").doc("state");
+    const month = new Date().toISOString().slice(0, 7);
+    await user.set({personasCreated: 20, personaCreationMonth: month, personasCreatedThisMonth: 9});
+    // Existing apps can mirror an active subscription without expiresAt.
+    await premium.set({active: true});
+    await beginCustomCreation(uid, "tenth");
+    await finishCustomCreation(uid, "tenth", {displayName: "Tenth"});
+    assert.equal((await user.get()).data()?.personasCreated, 21);
+    assert.equal((await user.get()).data()?.personasCreatedThisMonth, 10);
+    await assert.rejects(beginCustomCreation(uid, "eleventh"), {code: "resource-exhausted"});
+    assert.equal((await user.collection("persona").doc("main").get()).data()?.displayName, "Tenth");
+    await premium.set({active: false});
+    await assert.rejects(beginCustomCreation(uid, "downgraded"), {code: "failed-precondition"});
+  });
+});
+
+test("subscriber allowance resets in a new UTC month and failures/cancellations do not consume it", {skip: !emulated}, async () => {
+  await withUser(async (uid) => {
+    const user = getFirestore().doc(`users/${uid}`);
+    await user.set({personasCreated: 10, personaCreationMonth: "2000-01", personasCreatedThisMonth: 10});
+    await user.collection("premium").doc("state").set({active: true, expiresAt: Timestamp.fromMillis(Date.now() + 3600000)});
+    await beginCustomCreation(uid, "failed");
+    await failCustomCreation(uid, "failed", "Provider failed");
+    await beginCustomCreation(uid, "cancelled");
+    await cancelCustomCreation(uid, "cancelled");
+    assert.equal((await user.get()).data()?.personasCreated, 10);
+    assert.equal((await user.get()).data()?.personaCreationMonth, "2000-01");
+    await beginCustomCreation(uid, "success");
+    // Admission guarantees the allowance even if entitlement expires mid-generation.
+    await user.collection("premium").doc("state").update({expiresAt: Timestamp.fromMillis(0)});
+    await finishCustomCreation(uid, "success", {displayName: "New month"});
+    assert.equal((await user.get()).data()?.personaCreationMonth, new Date().toISOString().slice(0, 7));
+    assert.equal((await user.get()).data()?.personasCreatedThisMonth, 1);
+    await assert.rejects(beginCustomCreation(uid, "expired"), {code: "failed-precondition"});
+  });
+});
+
+test("free success counts across upgrade; old in-flight records remain completable", {skip: !emulated}, async () => {
+  await withUser(async (uid) => {
+    const user = getFirestore().doc(`users/${uid}`);
+    await beginCustomCreation(uid, "free");
+    // Simulate an in-flight request from before subscriptionCreation was recorded.
+    await user.collection("personaCreateRequests").doc("free").set({status: "running"});
+    await finishCustomCreation(uid, "free", {displayName: "Free"});
+    await user.collection("premium").doc("state").set({active: true});
+    await beginCustomCreation(uid, "paid");
+    await finishCustomCreation(uid, "paid", {displayName: "Paid"});
+    assert.equal((await user.get()).data()?.personasCreated, 2);
+    assert.equal((await user.get()).data()?.personasCreatedThisMonth, 2);
+  });
+});
+
+test("concurrent subscriber requests cannot exceed the monthly allowance", {skip: !emulated}, async () => {
+  await withUser(async (uid) => {
+    const user = getFirestore().doc(`users/${uid}`);
+    await user.set({personasCreated: 9, personaCreationMonth: new Date().toISOString().slice(0, 7), personasCreatedThisMonth: 9});
+    await user.collection("premium").doc("state").set({active: true});
+    const results = await Promise.allSettled([beginCustomCreation(uid, "a"), beginCustomCreation(uid, "b")]);
+    assert.equal(results.filter((r) => r.status === "fulfilled").length, 1);
+    const winner = results[0].status === "fulfilled" ? "a" : "b";
+    await finishCustomCreation(uid, winner, {displayName: "Last"});
+    await assert.rejects(finishCustomCreation(uid, winner, {displayName: "Duplicate"}), {code: "cancelled"});
+    await assert.rejects(beginCustomCreation(uid, "c"), {code: "resource-exhausted"});
+    assert.equal((await user.get()).data()?.personasCreatedThisMonth, 10);
+  });
+});
+
+test("concurrent requests admit only one; success blocks subsequent free creates", {skip: !emulated}, async () => {
   await withUser(async (uid) => {
     const results = await Promise.allSettled([
       beginCustomCreation(uid, "a"), beginCustomCreation(uid, "b"),
@@ -35,10 +105,10 @@ test("concurrent requests admit only one; success blocks all future creates", {s
     await finishCustomCreation(uid, winner, {displayName: "Custom"});
     const user = getFirestore().doc(`users/${uid}`);
     assert.equal((await user.get()).data()?.personasCreated, 1);
-    await assert.rejects(beginCustomCreation(uid, "c"), /already created/);
+    await assert.rejects(beginCustomCreation(uid, "c"), /used your free persona creation/);
     // Deleting the persona must not reset the lifetime allowance.
     await getFirestore().doc(`users/${uid}/persona/main`).delete();
-    await assert.rejects(beginCustomCreation(uid, "d"), /already created/);
+    await assert.rejects(beginCustomCreation(uid, "d"), /used your free persona creation/);
   });
 });
 

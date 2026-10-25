@@ -6,6 +6,11 @@ import {onCall, HttpsError} from "firebase-functions/v2/https";
 // Longer than the callable's 600s maximum execution time. A killed function
 // must not reserve the user's allowance forever.
 const LEASE_MS = 11 * 60 * 1000;
+const SUBSCRIBER_MONTHLY_LIMIT = 10;
+
+function monthlyCreations(data: FirebaseFirestore.DocumentData | undefined, month: string): number {
+  return data?.personaCreationMonth === month ? data.personasCreatedThisMonth ?? 0 : 0;
+}
 
 export function creationRequestID(raw: unknown): string {
   if (raw === undefined) return randomUUID(); // Older app versions.
@@ -21,10 +26,19 @@ export async function beginCustomCreation(uid: string, id: string): Promise<void
   const persona = db.doc(`users/${uid}/persona/main`);
   const request = db.doc(`users/${uid}/personaCreateRequests/${id}`);
   await db.runTransaction(async (tx) => {
-    const [userSnap, requestSnap] = await Promise.all([tx.get(user), tx.get(request)]);
+    const [userSnap, requestSnap, premiumSnap] = await Promise.all([
+      tx.get(user), tx.get(request), tx.get(user.collection("premium").doc("state")),
+    ]);
     const data = userSnap.data();
-    if ((data?.personasCreated ?? 0) >= 1) {
-      throw new HttpsError("failed-precondition", "You've already created your one custom persona.");
+    const premium = premiumSnap.data();
+    // Older apps mirror active subscriptions without an expiry date.
+    const subscribed = premium?.active === true && (premium.expiresAt == null ||
+      (premium.expiresAt instanceof Timestamp && premium.expiresAt.toMillis() > Date.now()));
+    if (!subscribed && (data?.personasCreated ?? 0) >= 1) {
+      throw new HttpsError("failed-precondition", "You've used your free persona creation. Subscribe to create more custom personas.");
+    }
+    if (subscribed && monthlyCreations(data, new Date().toISOString().slice(0, 7)) >= SUBSCRIBER_MONTHLY_LIMIT) {
+      throw new HttpsError("resource-exhausted", "You've reached your monthly persona creation allowance. Try again next month.");
     }
     if (requestSnap.data()?.status) {
       throw new HttpsError("failed-precondition", "This creation request has already been handled. Please try again.");
@@ -35,7 +49,7 @@ export async function beginCustomCreation(uid: string, id: string): Promise<void
     }
     const job = {id, kind: "create", status: "running", startedAt: Timestamp.now()};
     tx.set(user, {activePersonaCreate: {id, startedAt: job.startedAt}}, {merge: true});
-    tx.set(request, {status: "running", startedAt: job.startedAt}, {merge: true});
+    tx.set(request, {status: "running", startedAt: job.startedAt, subscriptionCreation: subscribed}, {merge: true});
     // Preserve the current persona until success. Cancelling must keep it usable.
     tx.set(persona, {job}, {merge: true});
   });
@@ -56,13 +70,24 @@ export async function finishCustomCreation(
         personaSnap.data()?.job?.id !== id || requestSnap.data()?.status !== "running") {
       throw new HttpsError("cancelled", "Persona creation was cancelled.");
     }
-    if ((userSnap.data()?.personasCreated ?? 0) >= 1) {
-      throw new HttpsError("failed-precondition", "You've already created your one custom persona.");
+    // Honor the subscription checked at admission even if it expires while
+    // images are generating. Clients cannot write this request record.
+    const subscribed = requestSnap.data()?.subscriptionCreation === true;
+    const data = userSnap.data();
+    const month = new Date().toISOString().slice(0, 7);
+    const monthlyCount = monthlyCreations(data, month);
+    if (!subscribed && (data?.personasCreated ?? 0) >= 1) {
+      throw new HttpsError("failed-precondition", "You've used your free persona creation. Subscribe to create more custom personas.");
+    }
+    if (subscribed && monthlyCount >= SUBSCRIBER_MONTHLY_LIMIT) {
+      throw new HttpsError("resource-exhausted", "You've reached your monthly persona creation allowance. Try again next month.");
     }
     // Publish the persona and consume the allowance in the same transaction.
     tx.set(persona, {...descriptor, creationRequestID: id});
     tx.set(user, {
       personasCreated: FieldValue.increment(1),
+      personaCreationMonth: month,
+      personasCreatedThisMonth: monthlyCount + 1,
       lastPersonaCreatedAt: FieldValue.serverTimestamp(),
       activePersonaCreate: FieldValue.delete(),
     }, {merge: true});
