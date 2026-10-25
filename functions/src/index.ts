@@ -4,6 +4,8 @@ import {initializeApp} from "firebase-admin/app";
 initializeApp();
 setGlobalOptions({maxInstances: 10});
 
+export {registerPersonaActivity} from "./persona/personaActivityPush.js";
+export {cancelPersonaCreation} from "./persona/customCreation.js";
 export {onboardCreatePersona} from "./persona/onboardCreatePersona.js";
 export {regeneratePersonaImages} from "./persona/regeneratePersonaImages.js";
 export {selectPresetPersona} from "./persona/selectPresetPersona.js";

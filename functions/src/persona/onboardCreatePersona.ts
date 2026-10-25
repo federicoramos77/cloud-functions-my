@@ -1,7 +1,8 @@
 import {onCall, HttpsError} from "firebase-functions/v2/https";
 import {defineSecret} from "firebase-functions/params";
 import * as logger from "firebase-functions/logger";
-import {getFirestore, FieldValue} from "firebase-admin/firestore";
+import {FieldValue} from "firebase-admin/firestore";
+import {getStorage} from "firebase-admin/storage";
 import OpenAI from "openai";
 import {buildReferencePrompt} from "./referencePrompt.js";
 import {
@@ -22,7 +23,10 @@ import {sanitizeAppearancePrompt} from "./personaPromptSanitizer.js";
 import {resolvePersonaTimezone} from "./resolveTimezone.js";
 import {mirrorToLifeClock} from "../proactive/lifeClockOps.js";
 import {sendPersonaReadyPush} from "../push/sendPersonaReadyPush.js";
-import {deleteUserScopedAssets} from "../cleanup/deleteUserScopedAssets.js";
+import {pushPersonaActivity, updatePersonaActivityStage} from "./personaActivityPush.js";
+import {personaActivityThumbnail} from "./personaActivityPayload.js";
+import {preparePersonaReplacementCleanup} from "./personaReplacementCleanup.js";
+import {beginCustomCreation, finishCustomCreation, failCustomCreation, creationRequestID} from "./customCreation.js";
 import {
   Gender,
   GENDERS,
@@ -171,6 +175,8 @@ export const onboardCreatePersona = onCall(
     }
 
     const input = validate(request.data);
+    const requestID = creationRequestID(request.data?.requestID);
+    await beginCustomCreation(uid, requestID);
 
     logger.info("onboardCreatePersona: starting", {
       uid,
@@ -181,7 +187,7 @@ export const onboardCreatePersona = onCall(
     });
 
     try {
-      return await runOnboard({uid, input});
+      return await runOnboard({uid, input, requestID});
     } catch (err) {
       let userMessage: string;
       let outboundError: HttpsError;
@@ -198,26 +204,11 @@ export const onboardCreatePersona = onCall(
         outboundError = new HttpsError("internal", userMessage);
       }
 
-      // Best-effort failure write so the iOS listener can resolve to .failed.
-      // Swallow update errors — if Firestore is itself down, we still rethrow
-      // the original cause to the caller.
-      await getFirestore()
-        .doc(`users/${uid}/persona/main`)
-        .update({
-          job: {
-            kind: "create",
-            status: "failed",
-            startedAt: FieldValue.serverTimestamp(),
-            error: userMessage,
-          },
-        })
-        .catch((updateErr) => {
-          logger.error("onboardCreatePersona: failure-state write failed", {
-            uid,
-            updateErr,
-          });
-        });
+      await failCustomCreation(uid, requestID, userMessage).catch((updateErr) => {
+        logger.error("onboardCreatePersona: failure-state write failed", {uid, updateErr});
+      });
 
+      await pushPersonaActivity(uid, requestID);
       throw outboundError;
     }
   }
@@ -226,105 +217,93 @@ export const onboardCreatePersona = onCall(
 async function runOnboard(args: {
   uid: string;
   input: PersonaInput;
+  requestID: string;
 }): Promise<OnboardCreatePersonaResponse> {
-  const {uid, input} = args;
-  const docRef = getFirestore().doc(`users/${uid}/persona/main`);
+  const {uid, input, requestID} = args;
 
-  // Replace the persona doc atomically: `set` (not merge) drops every
-  // prior field so the iOS listener sees a clean OLD → running transition
-  // with no leftover image URLs or backstory hanging around in the
-  // intermediate state. Onboarding is the only place a fresh persona is
-  // born, so a full overwrite is correct.
-  await docRef.set({
-    ...input,
-    regenerateCount: 0,
-    job: {
-      kind: "create",
-      status: "running",
-      startedAt: FieldValue.serverTimestamp(),
-    },
-  });
+  const uploadedPaths: string[] = [];
+  let committed = false;
+  const saveImage: typeof savePersonaImage = async (args) => {
+    const image = await savePersonaImage(args);
+    uploadedPaths.push(image.storagePath);
+    return image;
+  };
+  try {
+    const cleanupPreviousPersona = await preparePersonaReplacementCleanup(uid);
+    const replicate = makeReplicateClient(REPLICATE_API_TOKEN.value());
+    const openai = new OpenAI({apiKey: OPENAI_API_KEY.value()});
 
-  // The iOS keychain restores the same Anonymous Auth uid across an
-  // uninstall, so storage + persona-bound subcollections (lifeClock,
-  // proactiveContext, proactiveResponses, usage) from a previous install
-  // can survive. Wipe them in parallel with generation; preserve `premium`
-  // + `fcmTokens` (mirrors deleteUserData) and `persona` (we just wrote
-  // the new doc to it).
-  // Storage filenames under personas/{uid}/ are UUID-suffixed, so the
-  // in-flight delete cannot race the new reference write.
-  const cleanupPromise = deleteUserScopedAssets(uid, {
-    preserveSubcollections: ["premium", "fcmTokens", "persona"],
-    deleteUserDoc: false,
-  });
+    // 1) Reference sheet (slowest single Replicate call, ~45s at medium) runs
+    //    in parallel with backstory + wardrobe generation (OpenAI calls,
+    //    ~5–15s) so the text generation hides under the image's wall-clock cost.
+    logger.info("onboardCreatePersona: generating reference + backstory + wardrobe", {uid});
+    const [referenceBytes, backstory, wardrobe] = await Promise.all([
+      generateReferenceWithSanitizeRetry({replicate, openai, input, uid}),
+      generateBackstory({input, uid, openai}),
+      generateWardrobe({input, uid, openai}),
+    ]);
 
-  const replicate = makeReplicateClient(REPLICATE_API_TOKEN.value());
-  const openai = new OpenAI({apiKey: OPENAI_API_KEY.value()});
-
-  // 1) Reference sheet (slowest single Replicate call, ~45s at medium) runs
-  //    in parallel with backstory + wardrobe generation (OpenAI calls,
-  //    ~5–15s) so the text generation hides under the image's wall-clock cost.
-  logger.info("onboardCreatePersona: generating reference + backstory + wardrobe", {uid});
-  const [referenceBytes, backstory, wardrobe] = await Promise.all([
-    generateReferenceWithSanitizeRetry({replicate, openai, input, uid}),
-    generateBackstory({input, uid, openai}),
-    generateWardrobe({input, uid, openai}),
-  ]);
-
-  // Surface any cleanup failure before we start saving new files.
-  await cleanupPromise;
-
-  const personaTimezone = resolvePersonaTimezone(
-    backstory.currentCity,
-    input.userTimezone
-  );
-  logger.info("onboardCreatePersona: resolved timezone", {
-    uid,
-    currentCity: backstory.currentCity,
-    personaTimezone,
-    fellBackToUserTz: personaTimezone === input.userTimezone,
-  });
-
-  const reference = await savePersonaImage({
-    uid,
-    bytes: referenceBytes,
-    kind: "reference",
-  });
-
-  // The reference is our identity anchor for both derived images. We pass
-  // it as a data URI so Replicate doesn't need a publicly reachable URL —
-  // works the same regardless of bucket permissions or signed-URL creds.
-  const referenceInputURI = bytesToDataURI(referenceBytes);
-
-  // 2 + 3) Headshot (square close-up) + full body (portrait full figure).
-  // No user-text in these prompts (just age + gender), so a SensitiveContentError
-  // here can't be fixed by sanitizing input — it bubbles up to the onCall handler
-  // which surfaces it as failed-precondition.
-  logger.info("onboardCreatePersona: generating headshot + full body", {uid});
-  const [headshot, fullBody] = await Promise.all([
-    runReplicateImage(replicate, {
-      prompt: buildHeadshotPrompt(input),
-      aspectRatio: "1:1",
-      quality: "low",
-      inputImages: [referenceInputURI],
+    const personaTimezone = resolvePersonaTimezone(
+      backstory.currentCity,
+      input.userTimezone
+    );
+    logger.info("onboardCreatePersona: resolved timezone", {
       uid,
-    }).then((bytes) =>
-      savePersonaImage({uid, bytes, kind: "headshot"})
-    ),
-    runReplicateImage(replicate, {
-      prompt: buildFullBodyPrompt(input),
-      aspectRatio: "2:3",
-      quality: "low",
-      inputImages: [referenceInputURI],
-      uid,
-    }).then((bytes) =>
-      savePersonaImage({uid, bytes, kind: "fullbody"})
-    ),
-  ]);
+      currentCity: backstory.currentCity,
+      personaTimezone,
+      fellBackToUserTz: personaTimezone === input.userTimezone,
+    });
 
-  const now = FieldValue.serverTimestamp();
-  await Promise.all([
-    docRef.update({
+    const reference = await saveImage({
+      uid,
+      bytes: referenceBytes,
+      kind: "reference",
+    });
+
+    // The reference is our identity anchor for both derived images. We pass
+    // it as a data URI so Replicate doesn't need a publicly reachable URL —
+    // works the same regardless of bucket permissions or signed-URL creds.
+    const referenceInputURI = bytesToDataURI(referenceBytes);
+
+    // 2 + 3) Headshot (square close-up) + full body (portrait full figure).
+    // No user-text in these prompts (just age + gender), so a SensitiveContentError
+    // here can't be fixed by sanitizing input — it bubbles up to the onCall handler
+    // which surfaces it as failed-precondition.
+    logger.info("onboardCreatePersona: generating headshot + full body", {uid});
+    await updatePersonaActivityStage(uid, requestID);
+    let headshotThumbnail: string | undefined;
+    const images = await Promise.allSettled([
+      runReplicateImage(replicate, {
+        prompt: buildHeadshotPrompt(input),
+        aspectRatio: "1:1",
+        quality: "low",
+        inputImages: [referenceInputURI],
+        uid,
+      }).then(async (bytes) => {
+        headshotThumbnail = await personaActivityThumbnail(bytes).catch(() => undefined);
+        return saveImage({uid, bytes, kind: "headshot"});
+      }),
+      runReplicateImage(replicate, {
+        prompt: buildFullBodyPrompt(input),
+        aspectRatio: "2:3",
+        quality: "low",
+        inputImages: [referenceInputURI],
+        uid,
+      }).then((bytes) =>
+        saveImage({uid, bytes, kind: "fullbody"})
+      ),
+    ]);
+
+    const [headshotResult, fullBodyResult] = images;
+    if (headshotResult.status === "rejected") throw headshotResult.reason;
+    if (fullBodyResult.status === "rejected") throw fullBodyResult.reason;
+    const headshot = headshotResult.value;
+    const fullBody = fullBodyResult.value;
+
+    const now = FieldValue.serverTimestamp();
+    await finishCustomCreation(uid, requestID, {
+      ...input,
+      regenerateCount: 0,
       backstory,
       wardrobe,
       timezone: personaTimezone,
@@ -336,43 +315,47 @@ async function runOnboard(args: {
       fullBodyURL: fullBody.signedURL,
       createdAt: now,
       updatedAt: now,
-      job: FieldValue.delete(),
-    }),
-    mirrorToLifeClock(uid, {textingFrequency: input.textingFrequency}),
-    // users/{uid} survives deleteUserData — increment here for lifetime
-    // abuse / cost tracking across explicit data wipes.
-    getFirestore()
-      .doc(`users/${uid}`)
-      .set(
-        {
-          personasCreated: FieldValue.increment(1),
-          lastPersonaCreatedAt: now,
-        },
-        {merge: true}
-      ),
-  ]);
+    }, headshotThumbnail);
+    committed = true;
+    await pushPersonaActivity(uid, requestID);
+    // Only discard the old persona's assets after the replacement is committed.
+    // Before this point, cancellation must leave the old conversation usable.
+    await cleanupPreviousPersona();
+    // Post-commit housekeeping must not turn a successful creation into failure.
+    await mirrorToLifeClock(uid, {
+      textingFrequency: input.textingFrequency,
+      userTimeZone: personaTimezone,
+    }).catch((error) => logger.error("Persona life clock update failed", {uid, error}));
 
-  logger.info("onboardCreatePersona: complete", {
-    uid,
-    reference: reference.storagePath,
-    headshot: headshot.storagePath,
-    fullBody: fullBody.storagePath,
-  });
+    logger.info("onboardCreatePersona: complete", {
+      uid,
+      reference: reference.storagePath,
+      headshot: headshot.storagePath,
+      fullBody: fullBody.storagePath,
+    });
 
-  // Pull the user back if they've left the GeneratingView during the long
-  // wait. Helper is fire-and-forget-ish (errors logged + swallowed) so a
-  // missing/stale token can't fail the callable.
-  await sendPersonaReadyPush(uid, input.displayName);
+    // Pull the user back if they've left the GeneratingView during the long
+    // wait. Helper is fire-and-forget-ish (errors logged + swallowed) so a
+    // missing/stale token can't fail the callable.
+    await sendPersonaReadyPush(uid, input.displayName);
 
-  return {
-    personaId: "main",
-    referenceURL: reference.signedURL,
-    referenceStoragePath: reference.storagePath,
-    headshotURL: headshot.signedURL,
-    headshotStoragePath: headshot.storagePath,
-    fullBodyURL: fullBody.signedURL,
-    fullBodyStoragePath: fullBody.storagePath,
-    regenerateCount: 0,
-    timezone: personaTimezone,
-  };
+    return {
+      personaId: "main",
+      referenceURL: reference.signedURL,
+      referenceStoragePath: reference.storagePath,
+      headshotURL: headshot.signedURL,
+      headshotStoragePath: headshot.storagePath,
+      fullBodyURL: fullBody.signedURL,
+      fullBodyStoragePath: fullBody.storagePath,
+      regenerateCount: 0,
+      timezone: personaTimezone,
+    };
+  } finally {
+    if (!committed) {
+      // Delete only this attempt's uploads; never the still-active persona.
+      await Promise.all(uploadedPaths.map((path) => getStorage().bucket().file(path)
+        .delete({ignoreNotFound: true})
+        .catch((error) => logger.warn("Cancelled persona image cleanup failed", {uid, path, error}))));
+    }
+  }
 }
