@@ -3,8 +3,7 @@ import {randomUUID} from "node:crypto";
 import {getStorage} from "firebase-admin/storage";
 import {HttpsError} from "firebase-functions/v2/https";
 import * as logger from "firebase-functions/logger";
-
-const REPLICATE_MODEL = "openai/gpt-image-2" as const;
+import {CURRENT_IMAGE_MODEL as REPLICATE_MODEL} from "./imageModel.js";
 
 export type AspectRatio = "1:1" | "3:2" | "2:3";
 export type Quality = "low" | "medium" | "high" | "auto";

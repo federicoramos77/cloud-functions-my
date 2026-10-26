@@ -19,3 +19,5 @@ export {tickProactiveLifeClock} from "./proactive/tickProactiveLifeClock.js";
 export {recordEntitlement} from "./billing/recordEntitlement.js";
 export {pruneStaleUsers} from "./cleanup/pruneStaleUsers.js";
 export {deleteUserData} from "./cleanup/deleteUserData.js";
+
+export {compareImageModels} from "./evaluation/compareImageModels.js";

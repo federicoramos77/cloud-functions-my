@@ -43,7 +43,7 @@ import {makeReplicateClient} from "../persona/personaImageGen.js";
 import {attachChatPhoto} from "./chatPhotoAttach.js";
 const OPENAI_API_KEY = defineSecret("OPENAI_API_KEY");
 const REPLICATE_API_TOKEN = defineSecret("REPLICATE_API_TOKEN");
-const OPENAI_MODEL = "gpt-5.4";
+const OPENAI_MODEL = "gpt-6.1-sol";
 // Cap the rolling history we feed the model — older context gets truncated
 // from the front. The client may send more, but we only forward the tail.
 const MAX_HISTORY = 40;
@@ -321,7 +321,7 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
 
     // Multimodal-friendly shape. A history entry that carries image bytes
     // (only the latest user turn ever does) goes up as a `content` array so
-    // gpt-5.4 can actually look at the photo. Everything else stays as
+    // the chat model can actually look at the photo. Everything else stays as
     // a plain string for minimal payload. We type as the SDK's
     // `EasyInputMessage` because it allows both `string` and array content
     // and accepts the `assistant` role we use for replayed history items.
