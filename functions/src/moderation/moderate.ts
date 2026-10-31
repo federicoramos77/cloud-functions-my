@@ -1,3 +1,4 @@
+import {consentCheckedFetch, requireAIConsent} from "../privacy/aiConsent.js";
 import {onCall, HttpsError} from "firebase-functions/v2/https";
 import {defineSecret} from "firebase-functions/params";
 import * as logger from "firebase-functions/logger";
@@ -16,12 +17,11 @@ interface ModerateResponse {
   categories: string[];
 }
 
-let openAIClient: OpenAI | undefined;
-function getOpenAI(): OpenAI {
-  if (!openAIClient) {
-    openAIClient = new OpenAI({apiKey: OPENAI_API_KEY.value()});
-  }
-  return openAIClient;
+function getOpenAI(uid: string): OpenAI {
+  return new OpenAI({
+    apiKey: OPENAI_API_KEY.value(),
+    fetch: consentCheckedFetch(uid),
+  });
 }
 
 function validate(raw: unknown): ModerateRequest {
@@ -53,9 +53,10 @@ export const moderate = onCall<unknown, Promise<ModerateResponse>>(
     }
 
     const input = validate(request.data);
+    await requireAIConsent(uid);
 
     try {
-      const result = await getOpenAI().moderations.create({
+      const result = await getOpenAI(uid).moderations.create({
         model: MODERATION_MODEL,
         input: input.text,
       });

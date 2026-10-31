@@ -1,3 +1,4 @@
+import {requireAIConsent} from "../privacy/aiConsent.js";
 import {onCall, HttpsError} from "firebase-functions/v2/https";
 import {defineSecret} from "firebase-functions/params";
 import * as logger from "firebase-functions/logger";
@@ -38,6 +39,7 @@ export const regeneratePersonaImages = onCall(
     if (!uid) {
       throw new HttpsError("unauthenticated", "Sign in first.");
     }
+    await requireAIConsent(uid);
 
     const docRef = getFirestore().doc(`users/${uid}/persona/main`);
     const personaSnap = await docRef.get();
@@ -75,7 +77,7 @@ export const regeneratePersonaImages = onCall(
         persona.referenceStoragePath
       );
 
-      const replicate = makeReplicateClient(REPLICATE_API_TOKEN.value());
+      const replicate = makeReplicateClient(REPLICATE_API_TOKEN.value(), uid);
 
       // Cleanup runs alongside the Replicate calls; UUID-suffixed save paths
       // mean the in-flight delete can't race the new files. We await the

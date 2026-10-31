@@ -1,3 +1,4 @@
+import {hasAIConsent} from "../privacy/aiConsent.js";
 import {onCall, HttpsError} from "firebase-functions/v2/https";
 import {getFirestore, Timestamp} from "firebase-admin/firestore";
 import * as logger from "firebase-functions/logger";
@@ -40,7 +41,14 @@ export const setProactiveContext = onCall(
       expiresAt: Timestamp.fromMillis(now.toMillis() + CONTEXT_TTL_MS),
     };
 
-    await getFirestore().doc(`users/${uid}/proactiveContext/main`).set(doc);
+    const db = getFirestore();
+    await db.runTransaction(async (tx) => {
+      const consent = await tx.get(db.doc(`users/${uid}/privacy/aiConsent`));
+      if (!hasAIConsent(consent.data())) {
+        throw new HttpsError("permission-denied", "AI data-sharing permission is required.");
+      }
+      tx.set(db.doc(`users/${uid}/proactiveContext/main`), doc);
+    });
     // The local persona is authoritative. Settings can change the pace
     // after creation, so refresh the scheduler's mirror on every snapshot.
     // Only this preference changes; cooldowns and unanswered counts survive.

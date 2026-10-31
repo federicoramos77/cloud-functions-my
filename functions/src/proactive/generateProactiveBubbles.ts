@@ -1,3 +1,4 @@
+import {consentCheckedFetch} from "../privacy/aiConsent.js";
 import {randomUUID} from "node:crypto";
 import {defineSecret} from "firebase-functions/params";
 import OpenAI from "openai";
@@ -12,12 +13,11 @@ import {PersonaContext} from "../chat/types.js";
 export const OPENAI_API_KEY = defineSecret("OPENAI_API_KEY");
 const OPENAI_MODEL = "gpt-5.4-mini";
 
-let openAIClient: OpenAI | undefined;
-function getOpenAI(): OpenAI {
-  if (!openAIClient) {
-    openAIClient = new OpenAI({apiKey: OPENAI_API_KEY.value()});
-  }
-  return openAIClient;
+function getOpenAI(uid: string): OpenAI {
+  return new OpenAI({
+    apiKey: OPENAI_API_KEY.value(),
+    fetch: consentCheckedFetch(uid),
+  });
 }
 
 export interface GenerateProactiveBubblesArgs {
@@ -92,7 +92,7 @@ export async function generateProactiveBubbles(
   let fullText = "";
   let openAIResponseId = "";
   try {
-    const stream = await getOpenAI().responses.create({
+    const stream = await getOpenAI(args.uid).responses.create({
       model: OPENAI_MODEL,
       input: messages,
       stream: true,

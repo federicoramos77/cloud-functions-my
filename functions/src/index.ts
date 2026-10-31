@@ -21,3 +21,5 @@ export {pruneStaleUsers} from "./cleanup/pruneStaleUsers.js";
 export {deleteUserData} from "./cleanup/deleteUserData.js";
 
 export {compareImageModels} from "./evaluation/compareImageModels.js";
+
+export {setAIConsent} from "./privacy/aiConsent.js";
