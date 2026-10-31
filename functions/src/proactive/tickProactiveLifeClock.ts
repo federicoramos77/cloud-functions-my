@@ -1,4 +1,3 @@
-import {consentCheckedFetch, requireAIConsent} from "../privacy/aiConsent.js";
 import {onSchedule} from "firebase-functions/v2/scheduler";
 import {getFirestore, Timestamp} from "firebase-admin/firestore";
 import * as logger from "firebase-functions/logger";
@@ -151,13 +150,6 @@ async function evaluateLifeClockDoc(
     nextTickAt: Timestamp.fromMillis(nextRegularTick(nowMs, userTimeZone)),
     lastTickAt: Timestamp.fromMillis(nowMs),
   });
-
-  try {
-    await requireAIConsent(uid);
-  } catch {
-    await slideForward();
-    return {outcome: "noContext"};
-  }
 
   const localHour = currentLocalHour(nowMs, userTimeZone);
   const minsSinceLastFire = lc.lastFireAt ?
@@ -323,8 +315,8 @@ async function generatePhotoForResponse(args: {
       outfitAnchors?: OutfitAnchorMap;
     };
 
-    const replicate = makeReplicateClient(REPLICATE_API_TOKEN.value(), uid);
-    const openai = new OpenAI({apiKey: OPENAI_API_KEY.value(), fetch: consentCheckedFetch(uid)});
+    const replicate = makeReplicateClient(REPLICATE_API_TOKEN.value());
+    const openai = new OpenAI({apiKey: OPENAI_API_KEY.value()});
 
     const wardrobe = await loadOrBackfillWardrobe({uid, personaDoc, openai});
     const resolved = await resolvePhotoOutfit({

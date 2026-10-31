@@ -1,4 +1,3 @@
-import {consentCheckedFetch, requireAIConsent} from "../privacy/aiConsent.js";
 import {onCall, HttpsError} from "firebase-functions/v2/https";
 import {defineSecret} from "firebase-functions/params";
 import * as logger from "firebase-functions/logger";
@@ -77,11 +76,12 @@ function imageQuotaDirective(usedToday: number, cap: number): string {
   ].join(" ");
 }
 
-function getOpenAI(uid: string): OpenAI {
-  return new OpenAI({
-    apiKey: OPENAI_API_KEY.value(),
-    fetch: consentCheckedFetch(uid),
-  });
+let openAIClient: OpenAI | undefined;
+function getOpenAI(): OpenAI {
+  if (!openAIClient) {
+    openAIClient = new OpenAI({apiKey: OPENAI_API_KEY.value()});
+  }
+  return openAIClient;
 }
 
 function validate(raw: unknown): ChatRequest {
@@ -224,7 +224,6 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
     }
 
     const input = validate(request.data);
-    await requireAIConsent(uid);
 
     // Look up the persona's timezone. Personas created before this field
     // landed don't have one — resolve from currentCity using the user's
@@ -357,7 +356,7 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
     let openAIResponseId = "";
 
     try {
-      const result = await getOpenAI(uid).responses.create({
+      const result = await getOpenAI().responses.create({
         model: OPENAI_MODEL,
         input: messages,
         stream: false,
@@ -514,7 +513,7 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
     // write commits; Cloud Functions v2 doesn't guarantee execution after
     // the response is sent, so fire-and-forget would be unsafe here.
     if (willGenerateImage && photoIntentId && photoScene && personaDoc) {
-      const replicate = makeReplicateClient(REPLICATE_API_TOKEN.value(), uid);
+      const replicate = makeReplicateClient(REPLICATE_API_TOKEN.value());
       const usageImagePayload = (usageSnap.data() ?? {}) as {
         outfitAnchors?: OutfitAnchorMap;
       };
@@ -528,7 +527,7 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
         intentId: photoIntentId,
         scene: photoScene,
         framing,
-        openai: getOpenAI(uid),
+        openai: getOpenAI(),
         replicate,
       });
     }

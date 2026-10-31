@@ -3,7 +3,7 @@ import * as logger from "firebase-functions/logger";
 import {deleteUserScopedAssets} from "./deleteUserScopedAssets.js";
 
 /**
- * User-initiated "Delete all data" callable. Preserves AI permission and `premium/state` —
+ * User-initiated "Delete all data" callable. Preserves `premium/state` —
  * losing a paid entitlement on data delete is worse UX than keeping the
  * subscription tied to the surviving uid. See `deleteUserScopedAssets` for
  * the rest of the wipe semantics.
@@ -23,7 +23,7 @@ export const deleteUserData = onCall(
     logger.info("deleteUserData: starting", {uid});
 
     await deleteUserScopedAssets(uid, {
-      preserveSubcollections: ["premium", "fcmTokens", "privacy"],
+      preserveSubcollections: ["premium", "fcmTokens"],
       deleteUserDoc: false,
     });
 

@@ -3,80 +3,51 @@ import assert from "node:assert/strict";
 import {initializeApp} from "firebase-admin/app";
 import {getFirestore, Transaction} from "firebase-admin/firestore";
 import {CallableRequest} from "firebase-functions/v2/https";
-import {
-  AI_CONSENT_VERSION, AIConsentRecord, hasAIConsent, validateAIConsent,
-  consentCheckedFetch, setAIConsent,
-} from "./aiConsent.js";
-import {moderate} from "../moderation/moderate.js";
-import {onboardCreatePersona} from "../persona/onboardCreatePersona.js";
-import {regeneratePersonaImages} from "../persona/regeneratePersonaImages.js";
+import {AIConsentRecord, validateAIConsent, setAIConsent} from "./aiConsent.js";
 
 initializeApp({projectId: "demo-ai-consent"});
 const db = getFirestore();
 const granted: AIConsentRecord = {
-  version: AI_CONSENT_VERSION, choice: "granted", updatedAtMs: 1000,
+  version: "2026-10-31.1", choice: "granted", updatedAtMs: 1000,
 };
 
-test("only a current affirmative record authorizes AI", () => {
-  for (const value of [undefined, {}, {...granted, version: "old"},
-    {...granted, choice: "withdrawn"}, {...granted, choice: "declined"},
-    {...granted, updatedAtMs: undefined}, {...granted, updatedAtMs: NaN}]) {
-    assert.equal(hasAIConsent(value), false);
-  }
-  assert.equal(hasAIConsent(granted), true);
-});
-
-test("old grants and malformed records cannot be submitted", () => {
+test("registration validates metadata and strips user content and claimed identity", () => {
   for (const value of [null, {}, {...granted, choice: true},
-    {...granted, updatedAtMs: -1}, {...granted, updatedAtMs: 1.5}]) {
+    {...granted, version: ""}, {...granted, version: " "}, {...granted, version: "x".repeat(65)},
+    {...granted, updatedAtMs: -1}, {...granted, updatedAtMs: 1.5},
+    {...granted, updatedAtMs: NaN}, {...granted, updatedAtMs: Infinity}]) {
     assert.throws(() => validateAIConsent(value), {code: "invalid-argument"});
   }
-  assert.throws(() => validateAIConsent({...granted, version: "old"}), {code: "failed-precondition"});
-  assert.equal(validateAIConsent({...granted, version: "old", choice: "withdrawn"}).choice, "withdrawn");
-  assert.deepEqual(validateAIConsent({...granted, privateContent: "must not be stored"}), granted);
-});
-
-test("provider transport blocks missing consent, later stages and retries after withdrawal", async () => {
-  let permitted = false;
-  let transmissions = 0;
-  const transport = consentCheckedFetch("user", async (uid) => {
-    assert.equal(uid, "user");
-    if (!permitted) throw new Error("No permission");
-  }, async () => {
-    transmissions++;
-    return new Response("ok");
+  assert.deepEqual(validateAIConsent({
+    ...granted, privateContent: "must not be stored", uid: "another-user",
+  }), granted);
+  // The server records the disclosure version. Only the app decides whether
+  // that version authorizes a new action; backend rollout order cannot gate AI.
+  assert.deepEqual(validateAIConsent({...granted, version: "older-disclosure"}), {
+    ...granted, version: "older-disclosure",
   });
-  await assert.rejects(() => transport("https://provider.example", {method: "POST", body: "private input"}));
-  assert.equal(transmissions, 0);
-  permitted = true;
-  await transport("https://provider.example");
-  permitted = false;
-  await assert.rejects(() => transport("https://provider.example"));
-  await assert.rejects(() => transport("https://provider.example"));
-  assert.equal(transmissions, 1);
-  permitted = true;
-  await transport("https://provider.example");
-  assert.equal(transmissions, 2);
 });
 
-test("moderation and image endpoints reject before touching a provider or starting a job", async (t) => {
-  t.mock.method(db, "doc", (path: string) => {
-    assert.equal(path, "users/user/privacy/aiConsent");
-    return {get: async () => ({data: () => undefined})};
+test("registration requires authentication before accessing storage", async (t) => {
+  const doc = t.mock.method(db, "doc", () => {
+    assert.fail("Unauthenticated requests must not access Firestore");
   });
-  const request = {auth: {uid: "user"}, data: {text: "private input"}} as CallableRequest;
-  await assert.rejects(() => moderate.run(request), {code: "permission-denied"});
-  await assert.rejects(() => onboardCreatePersona.run(request), {code: "permission-denied"});
-  await assert.rejects(() => regeneratePersonaImages.run(request), {code: "permission-denied"});
+  await assert.rejects(() => setAIConsent.run({data: granted} as CallableRequest), {code: "unauthenticated"});
+  assert.equal(doc.mock.callCount(), 0);
 });
 
-test("withdrawal erases proactive context and a delayed grant cannot override it", async (t) => {
-  let stored: AIConsentRecord | undefined;
+test("registration scopes metadata to the caller and orders explicit choices", async (t) => {
+  let stored: (AIConsentRecord & {receivedAt?: unknown}) | undefined;
   const deleted: string[] = [];
+  const written: string[] = [];
   t.mock.method(db, "runTransaction", async (body: (tx: Transaction) => Promise<void>) => {
     await body({
-      get: async () => ({data: () => stored}),
-      set: (_ref: unknown, data: AIConsentRecord) => {
+      get: async (ref: {path: string}) => {
+        assert.equal(ref.path, "aiConsentRecords/user");
+        return {data: () => stored};
+      },
+      set: (ref: {path: string}, data: typeof stored) => {
+        written.push(ref.path);
         stored = data;
       },
       delete: (ref: {path: string}) => {
@@ -84,14 +55,24 @@ test("withdrawal erases proactive context and a delayed grant cannot override it
       },
     } as unknown as Transaction);
   });
-  const send = (data: AIConsentRecord) => setAIConsent.run({auth: {uid: "user"}, data} as CallableRequest);
-  await send(granted);
-  await send({...granted, choice: "withdrawn", updatedAtMs: 2000});
-  assert.equal(hasAIConsent(stored), false);
+  const send = (data: unknown) => setAIConsent.run({auth: {uid: "user"}, data} as CallableRequest);
+  assert.deepEqual(await send({...granted, uid: "victim", message: "private"}), {ok: true});
+  assert.deepEqual(written, ["aiConsentRecords/user"]);
+  assert.ok(stored);
+  assert.deepEqual(Object.keys(stored).sort(), ["choice", "receivedAt", "updatedAtMs", "version"]);
+  assert.deepEqual(deleted, []);
+  const withdrawal = {...granted, choice: "withdrawn", updatedAtMs: 2000};
+  await send(withdrawal);
+  assert.equal(stored?.choice, "withdrawn");
   assert.deepEqual(deleted, ["users/user/proactiveContext/main"]);
   await assert.rejects(() => send(granted), {code: "failed-precondition"});
+  await assert.rejects(() => send({...withdrawal, choice: "granted"}), {code: "failed-precondition"});
+  await assert.rejects(() => send({...withdrawal, version: "different"}), {code: "failed-precondition"});
+  await send(withdrawal); // Safe retry also clears any late context upload.
   assert.equal(stored?.choice, "withdrawn");
   await send({...granted, updatedAtMs: 3000});
-  assert.equal(hasAIConsent(stored), true);
-  await assert.rejects(() => setAIConsent.run({data: granted} as CallableRequest), {code: "unauthenticated"});
+  assert.equal(stored?.choice, "granted");
+  await send({...granted, choice: "declined", updatedAtMs: 4000});
+  assert.equal(stored?.choice, "declined");
+  assert.deepEqual(deleted, Array(3).fill("users/user/proactiveContext/main"));
 });

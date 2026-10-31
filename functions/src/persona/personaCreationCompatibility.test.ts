@@ -1,7 +1,6 @@
 import {test} from "node:test";
 import assert from "node:assert/strict";
 import {CallableRequest} from "firebase-functions/v2/https";
-import * as consent from "../privacy/aiConsent.js";
 import * as creation from "./customCreation.js";
 import {onboardCreatePersona} from "./onboardCreatePersona.js";
 
@@ -15,7 +14,6 @@ const legacyInput = {
 const request = (data: unknown) => ({data, auth: {uid: "compatibility-test"}} as CallableRequest);
 
 test("callable accepts old payloads and assigns a server request ID", async (t) => {
-  t.mock.method(consent, "requireAIConsent", async () => undefined);
   const ids: string[] = [];
   const stopped = new Error("Stop before paid generation");
   t.mock.method(creation, "beginCustomCreation", async (uid: string, id: string) => {
@@ -30,7 +28,6 @@ test("callable accepts old payloads and assigns a server request ID", async (t) 
 });
 
 test("current payload uses the same allowance gate and preserves its request ID", async (t) => {
-  t.mock.method(consent, "requireAIConsent", async () => undefined);
   const stopped = new Error("Stop before paid generation");
   t.mock.method(creation, "beginCustomCreation", async (uid: string, id: string) => {
     assert.equal(uid, "compatibility-test");
@@ -43,7 +40,6 @@ test("current payload uses the same allowance gate and preserves its request ID"
 });
 
 test("malformed request IDs are rejected before generation", async (t) => {
-  t.mock.method(consent, "requireAIConsent", async () => undefined);
   const begin = t.mock.method(creation, "beginCustomCreation", async () => {
     assert.fail("Invalid requests must not reserve an allowance or start generation");
   });

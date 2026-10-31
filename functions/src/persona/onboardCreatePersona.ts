@@ -1,4 +1,3 @@
-import {consentCheckedFetch, requireAIConsent} from "../privacy/aiConsent.js";
 import {onCall, HttpsError} from "firebase-functions/v2/https";
 import {defineSecret} from "firebase-functions/params";
 import * as logger from "firebase-functions/logger";
@@ -175,7 +174,6 @@ export const onboardCreatePersona = onCall(
       throw new HttpsError("unauthenticated", "Sign in first.");
     }
 
-    await requireAIConsent(uid);
     const input = validate(request.data);
     const requestID = creationRequestID(request.data?.requestID);
     await beginCustomCreation(uid, requestID);
@@ -232,8 +230,8 @@ async function runOnboard(args: {
   };
   try {
     const cleanupPreviousPersona = await preparePersonaReplacementCleanup(uid);
-    const replicate = makeReplicateClient(REPLICATE_API_TOKEN.value(), uid);
-    const openai = new OpenAI({apiKey: OPENAI_API_KEY.value(), fetch: consentCheckedFetch(uid)});
+    const replicate = makeReplicateClient(REPLICATE_API_TOKEN.value());
+    const openai = new OpenAI({apiKey: OPENAI_API_KEY.value()});
 
     // 1) Reference sheet (slowest single Replicate call, ~45s at medium) runs
     //    in parallel with backstory + wardrobe generation (OpenAI calls,

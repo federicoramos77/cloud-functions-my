@@ -8,7 +8,7 @@ import * as logger from "firebase-functions/logger";
  */
 export async function preparePersonaReplacementCleanup(uid: string): Promise<() => Promise<void>> {
   const user = getFirestore().doc(`users/${uid}`);
-  const preserve = new Set(["premium", "fcmTokens", "privacy", "persona", "personaCreateRequests"]);
+  const preserve = new Set(["premium", "fcmTokens", "persona", "personaCreateRequests"]);
   const [[files], collections] = await Promise.all([
     getStorage().bucket().getFiles({prefix: `personas/${uid}/`}),
     user.listCollections(),

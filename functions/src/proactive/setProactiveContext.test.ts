@@ -1,11 +1,10 @@
 import {test} from "node:test";
 import assert from "node:assert/strict";
 import {initializeApp} from "firebase-admin/app";
-import {getFirestore, Transaction} from "firebase-admin/firestore";
+import {getFirestore, DocumentReference} from "firebase-admin/firestore";
 import {CallableRequest} from "firebase-functions/v2/https";
 import * as lifeClock from "./lifeClockOps.js";
 import {setProactiveContext} from "./setProactiveContext.js";
-import {AI_CONSENT_VERSION} from "../privacy/aiConsent.js";
 
 initializeApp({projectId: "demo-frequency-settings"});
 const db = getFirestore();
@@ -24,13 +23,11 @@ const request = (frequency: string) => ({
 
 test("frequency changes reach the scheduler without resetting its other state", async (t) => {
   const snapshots: string[] = [];
-  t.mock.method(db, "runTransaction", async (body: (tx: Transaction) => Promise<void>) => {
-    await body({
-      get: async () => ({data: () => ({version: AI_CONSENT_VERSION, choice: "granted", updatedAtMs: 1})}),
-      set: (_ref: unknown, value: {persona: {textingFrequency: string}}) => {
-        snapshots.push(value.persona.textingFrequency);
-      },
-    } as unknown as Transaction);
+  t.mock.method(db, "doc", (path: string) => {
+    assert.equal(path, "users/frequency-test/proactiveContext/main");
+    return {set: async (value: {persona: {textingFrequency: string}}) => {
+      snapshots.push(value.persona.textingFrequency);
+    }} as unknown as DocumentReference;
   });
   const mirror = t.mock.method(lifeClock, "mirrorToLifeClock", async () => undefined);
   for (const frequency of ["low", "high", "medium"]) {
@@ -56,32 +53,10 @@ test("invalid or unauthenticated changes never reach persistence", async (t) => 
 });
 
 test("scheduler sync failures are returned instead of reporting success", async (t) => {
-  t.mock.method(db, "runTransaction", async (body: (tx: Transaction) => Promise<void>) => {
-    await body({
-      get: async () => ({data: () => ({version: AI_CONSENT_VERSION, choice: "granted", updatedAtMs: 1})}),
-      set: () => undefined,
-    } as unknown as Transaction);
-  });
+  t.mock.method(db, "doc", () => ({set: async () => undefined} as unknown as DocumentReference));
   const failure = new Error("Scheduler unavailable");
   t.mock.method(lifeClock, "mirrorToLifeClock", async () => {
     throw failure;
   });
   await assert.rejects(() => setProactiveContext.run(request("low")), failure);
-});
-
-
-test("context uploads without consent never save content or enable scheduling", async (t) => {
-  let writes = 0;
-  t.mock.method(db, "runTransaction", async (body: (tx: Transaction) => Promise<void>) => {
-    await body({
-      get: async () => ({data: () => undefined}),
-      set: () => {
-        writes++;
-      },
-    } as unknown as Transaction);
-  });
-  const mirror = t.mock.method(lifeClock, "mirrorToLifeClock", async () => undefined);
-  await assert.rejects(() => setProactiveContext.run(request("low")), {code: "permission-denied"});
-  assert.equal(writes, 0);
-  assert.equal(mirror.mock.callCount(), 0);
 });

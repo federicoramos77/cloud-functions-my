@@ -1,4 +1,3 @@
-import {consentCheckedFetch} from "../privacy/aiConsent.js";
 import Replicate from "replicate";
 import {randomUUID} from "node:crypto";
 import {getStorage} from "firebase-admin/storage";
@@ -31,11 +30,8 @@ export class SensitiveContentError extends Error {
 // useFileOutput:false — Replicate Node SDK ≥1.x returns FileOutput stream
 // objects by default; we want plain URL strings so the bytes-fetch path is
 // straightforward.
-export function makeReplicateClient(token: string, uid?: string): Replicate {
-  // Only the admin-only catalog seeder omits uid (no user data).
-  return new Replicate({auth: token, useFileOutput: false,
-    ...(uid ? {fetch: consentCheckedFetch(uid)} : {}),
-  });
+export function makeReplicateClient(token: string): Replicate {
+  return new Replicate({auth: token, useFileOutput: false});
 }
 
 // Backoff schedule for transient errors. Total wall-clock added on the
