@@ -51,9 +51,16 @@ export interface PersonaContext {
   backstory?: PersonaBackstory;
 }
 
-export interface ChatHistoryItem {
+export interface HistoryTurn {
   role: "user" | "assistant";
   text: string;
+}
+
+// Each chat exchange rewrites the stored proactive context from this window,
+// so the chat window and the stored context share one cap.
+export const MAX_HISTORY = 60;
+
+export interface ChatHistoryItem extends HistoryTurn {
   // Only ever set on the latest user entry — older user photos are collapsed
   // to a "[I sent a photo]" text placeholder before they're sent up. Bytes
   // are forwarded to the model in-flight only and never persisted server-side.

@@ -1,6 +1,6 @@
 import {HttpsError} from "firebase-functions/v2/https";
 import {ProactiveContextBundle} from "./types.js";
-import {PersonaContext} from "../chat/types.js";
+import {HistoryTurn, MAX_HISTORY, PersonaContext} from "../chat/types.js";
 import {
   GENDERS,
   Gender,
@@ -11,8 +11,6 @@ import {
   TextingFrequency,
   TextingStyle,
 } from "../persona/types.js";
-
-const MAX_HISTORY = 40;
 
 /**
  * Validates and normalises an inbound proactive context bundle from iOS.
@@ -63,7 +61,7 @@ export function validateContextBundle(raw: unknown): ProactiveContextBundle {
   };
 
   const historyRaw = Array.isArray(ctx.history) ? ctx.history : [];
-  const history: Array<{role: "user" | "assistant"; text: string}> = [];
+  const history: HistoryTurn[] = [];
   for (const item of historyRaw) {
     if (item === null || typeof item !== "object") continue;
     const h = item as Record<string, unknown>;

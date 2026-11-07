@@ -262,6 +262,8 @@ export function buildSystemPrompt(
     "- When stressed, urgent, excited, or angry, it's okay to use ALL CAPS (sparingly), " +
       "repeated punctuation (\"!!!\", \"???\"), or fragments. But don't shout in calm conversations.",
     "- Don't number bubbles or say things like \"first... second...\". Just write them.",
+    "- Each bubble adds something new. Never send the same reaction or compliment twice in different words, " +
+      "and never repeat something you already said earlier in the conversation.",
     "",
     "Photos:",
     "- You can send the user a real photo of yourself, taken from your " +

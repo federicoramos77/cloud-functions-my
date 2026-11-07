@@ -13,6 +13,7 @@ import {
   ChatResponseDocBubble,
   ChatSelfFactCandidate,
   ChatUserFactCandidate,
+  MAX_HISTORY,
   PersonaContext,
   SelfFactKind,
   SELF_FACT_KINDS,
@@ -41,12 +42,10 @@ import {sendChatBubblePush} from "../push/sendChatBubblePush.js";
 import {readFcmToken} from "../push/fcmTokenManagement.js";
 import {makeReplicateClient} from "../persona/personaImageGen.js";
 import {attachChatPhoto} from "./chatPhotoAttach.js";
+import {recordChatExchange} from "../proactive/contextHistory.js";
 const OPENAI_API_KEY = defineSecret("OPENAI_API_KEY");
 const REPLICATE_API_TOKEN = defineSecret("REPLICATE_API_TOKEN");
 const OPENAI_MODEL = "gpt-6.1-sol";
-// Cap the rolling history we feed the model — older context gets truncated
-// from the front. The client may send more, but we only forward the tail.
-const MAX_HISTORY = 40;
 // Cap on inbound persona self-facts. Client also caps locally; server cap
 // is a defensive belt-and-suspenders.
 const MAX_PERSONA_SELF_FACTS = 100;
@@ -562,6 +561,10 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
           unansweredFiresInRow: 0,
         }, {merge: true})
         .catch((err) => logger.warn("chat: lifeClock update failed", {uid, err: String(err)})),
+      // The stored snapshot only refreshes when the app backgrounds; without
+      // this, the next proactive ping is written blind to this whole exchange.
+      recordChatExchange(uid, input.history, deliveredBubbles.map((bubble) => bubble.text))
+        .catch((err) => logger.warn("chat: context history update failed", {uid, err: String(err)})),
     ]);
 
     logger.info("chat: complete", {

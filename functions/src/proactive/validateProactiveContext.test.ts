@@ -60,17 +60,16 @@ test("validateContextBundle: drops history items with bad role or non-string tex
   ]);
 });
 
-test("validateContextBundle: clamps history to last 40 turns", () => {
+test("validateContextBundle: clamps history to last 60 turns", () => {
   const raw = validRaw();
-  raw.history = Array.from({length: 60}, (_, i) => ({
+  raw.history = Array.from({length: 80}, (_, i) => ({
     role: (i % 2 === 0 ? "user" : "assistant") as "user" | "assistant",
     text: `m${i}`,
   }));
   const out = validateContextBundle(raw);
-  assert.equal(out.history.length, 40);
-  // Newest 40 are kept — first kept is index 20.
+  assert.equal(out.history.length, 60);
   assert.equal(out.history[0].text, "m20");
-  assert.equal(out.history[39].text, "m59");
+  assert.equal(out.history[59].text, "m79");
 });
 
 test("validateContextBundle: tolerates missing personaSelfFacts", () => {

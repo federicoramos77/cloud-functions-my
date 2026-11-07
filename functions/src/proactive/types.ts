@@ -11,7 +11,7 @@
 // push is throttled by iOS and can't carry enough payload to drive
 // generation on-device on wake).
 
-import {PersonaContext} from "../chat/types.js";
+import {HistoryTurn, PersonaContext} from "../chat/types.js";
 import {TextingFrequency} from "../persona/types.js";
 
 // === Archetypes ===
@@ -77,7 +77,7 @@ export interface LifeClockDoc {
 // `expiresAt` (configure once in Firestore console:
 // users/*/proactiveContext/*.expiresAt).
 export interface ProactiveContextDoc {
-  history: Array<{role: "user" | "assistant"; text: string}>;
+  history: HistoryTurn[];
   memories: string[];
   personaSelfFacts: string[];
   persona: PersonaContext;
@@ -120,7 +120,7 @@ export interface ProactiveImage {
 // === Wire types — proactive context bundle ===
 
 export interface ProactiveContextBundle {
-  history: Array<{role: "user" | "assistant"; text: string}>;
+  history: HistoryTurn[];
   memories: string[];
   // Persona's own self-facts invented in earlier conversations. Same wire
   // shape as `memories`; folded into the proactive system prompt so a

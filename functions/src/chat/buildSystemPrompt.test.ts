@@ -101,3 +101,9 @@ test("falls back to legacy bucket when lastMessageISO is absent", () => {
   });
   assert.match(out, /3 days ago. Pick up naturally/);
 });
+
+test("tells the persona every bubble must add something, never the same praise reworded", () => {
+  const prompt = buildSystemPrompt(persona, [], [], 4, sameTzContext);
+  assert.match(prompt, /Each bubble adds something new/);
+  assert.match(prompt, /same reaction or compliment/);
+});
