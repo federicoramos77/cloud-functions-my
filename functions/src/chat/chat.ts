@@ -45,6 +45,7 @@ import {makeReplicateClient} from "../persona/personaImageGen.js";
 import {attachChatPhoto} from "./chatPhotoAttach.js";
 import {recordChatExchange} from "../proactive/contextHistory.js";
 import {claimResponseDoc} from "./claimResponse.js";
+import {updateIfExists} from "./updateIfExists.js";
 const OPENAI_API_KEY = defineSecret("OPENAI_API_KEY");
 const REPLICATE_API_TOKEN = defineSecret("REPLICATE_API_TOKEN");
 const OPENAI_MODEL = "gpt-6.1-sol";
@@ -331,12 +332,10 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
       };
     }
 
-    getFirestore()
-      .doc(`users/${uid}/lifeClock/main`)
-      .set({
-        lastUserActivityAt: FieldValue.serverTimestamp(),
-        unansweredFiresInRow: 0,
-      }, {merge: true})
+    updateIfExists(getFirestore().doc(`users/${uid}/lifeClock/main`), {
+      lastUserActivityAt: FieldValue.serverTimestamp(),
+      unansweredFiresInRow: 0,
+    })
       .catch((err) => logger.warn("chat: lifeClock kickoff stamp failed", {uid, err: String(err)}));
 
     const systemPrompt = buildSystemPrompt(
@@ -762,13 +761,12 @@ async function markResponseError(
   errorCode: string,
   errorMessage: string
 ): Promise<void> {
-  await responseRef
-    .set({
-      status: "error",
-      errorCode,
-      errorMessage,
-      updatedAt: FieldValue.serverTimestamp(),
-    }, {merge: true})
+  await updateIfExists(responseRef, {
+    status: "error",
+    errorCode,
+    errorMessage,
+    updatedAt: FieldValue.serverTimestamp(),
+  })
     .catch((err) => {
       logger.warn("chat: failed to write error to response doc", {
         err: String(err),
