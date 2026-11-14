@@ -43,17 +43,17 @@ import {readFcmToken} from "../push/fcmTokenManagement.js";
 import {makeReplicateClient} from "../persona/personaImageGen.js";
 import {attachChatPhoto} from "./chatPhotoAttach.js";
 import {recordChatExchange} from "../proactive/contextHistory.js";
+import {claimResponseDoc} from "./claimResponse.js";
 const OPENAI_API_KEY = defineSecret("OPENAI_API_KEY");
 const REPLICATE_API_TOKEN = defineSecret("REPLICATE_API_TOKEN");
 const OPENAI_MODEL = "gpt-6.1-sol";
 // Cap on inbound persona self-facts. Client also caps locally; server cap
 // is a defensive belt-and-suspenders.
 const MAX_PERSONA_SELF_FACTS = 100;
-// Backstop TTL for the response doc. The iOS client deletes the doc as soon
-// as `status: "done"` is observed and bubbles are persisted to SwiftData,
-// but a force-kill or network drop mid-delivery would leave the doc
-// orphaned. Firestore TTL on `expiresAt` cleans those up.
-const RESPONSE_DOC_TTL_MS = 60 * 60 * 1000;
+// The iOS client deletes the doc once bubbles are persisted to SwiftData;
+// the 7-day TTL on `expiresAt` covers users who open the app long after the
+// reply landed (or never collect it).
+const RESPONSE_DOC_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 // Presence freshness window: we treat the user as "in foreground" only if
 // their iOS app updated the presence doc within this window. Anything
 // staler is treated as backgrounded so a force-killed install doesn't
@@ -288,16 +288,24 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
     // a kickoff round-trip.
     const responseId = input.userMessageId;
     const responseRef = getFirestore().doc(`users/${uid}/chatResponses/${responseId}`);
-    await responseRef.set({
-      responseId,
-      userMessageId: input.userMessageId,
-      status: "generating",
-      bubbles: [],
-      userFactCandidates: [],
-      selfFactCandidates: [],
-      createdAt: FieldValue.serverTimestamp(),
-      expiresAt: Timestamp.fromMillis(Date.now() + RESPONSE_DOC_TTL_MS),
-    });
+    const claim = await claimResponseDoc(
+      responseRef,
+      input.userMessageId,
+      Date.now(),
+      RESPONSE_DOC_TTL_MS
+    );
+    if (claim.kind === "alreadyClaimed") {
+      logger.info("chat: already claimed", {uid, responseId});
+      return {ok: true, responseId, alreadyClaimed: true};
+    }
+
+    getFirestore()
+      .doc(`users/${uid}/lifeClock/main`)
+      .set({
+        lastUserActivityAt: FieldValue.serverTimestamp(),
+        unansweredFiresInRow: 0,
+      }, {merge: true})
+      .catch((err) => logger.warn("chat: lifeClock kickoff stamp failed", {uid, err: String(err)}));
 
     const systemPrompt = buildSystemPrompt(
       input.persona,
@@ -410,7 +418,10 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
 
     // Switch to delivery: the listener can render bubbles as they're
     // appended without misinterpreting an empty array as "still thinking".
-    await responseRef.update({status: "delivering"});
+    await responseRef.update({
+      status: "delivering",
+      updatedAt: FieldValue.serverTimestamp(),
+    });
 
     // Keep the local mirror so each Firestore write replaces `bubbles`
     // wholesale — `arrayUnion` of structurally-identical objects can dedup
@@ -441,7 +452,10 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
       // listener emits bubbles before honoring done).
       const isLastBubble = i === bubbles.length - 1;
       if (!isLastBubble) {
-        await responseRef.update({bubbles: deliveredBubbles});
+        await responseRef.update({
+          bubbles: deliveredBubbles,
+          updatedAt: FieldValue.serverTimestamp(),
+        });
       }
 
       // Send a push only when the user is *not* foreground. Foreground
@@ -475,6 +489,7 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
       bubbles: deliveredBubbles,
       userFactCandidates: parsed.userFactCandidates,
       selfFactCandidates: parsed.selfFactCandidates,
+      updatedAt: FieldValue.serverTimestamp(),
     };
     let photoIntentId: string | null = null;
     if (willGenerateImage && photoScene) {
@@ -726,7 +741,12 @@ async function markResponseError(
   errorMessage: string
 ): Promise<void> {
   await responseRef
-    .set({status: "error", errorCode, errorMessage}, {merge: true})
+    .set({
+      status: "error",
+      errorCode,
+      errorMessage,
+      updatedAt: FieldValue.serverTimestamp(),
+    }, {merge: true})
     .catch((err) => {
       logger.warn("chat: failed to write error to response doc", {
         err: String(err),

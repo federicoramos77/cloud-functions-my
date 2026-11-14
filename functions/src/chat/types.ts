@@ -119,6 +119,9 @@ export interface ChatResponse {
   responseId?: string;
   errorCode?: string;
   errorMessage?: string;
+  /** True when this call attached to a turn another invocation already
+   *  claimed; no new generation was started. */
+  alreadyClaimed?: boolean;
 }
 
 /**
