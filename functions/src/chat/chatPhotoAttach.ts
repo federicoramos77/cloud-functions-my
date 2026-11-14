@@ -142,6 +142,7 @@ export async function attachChatPhoto(args: AttachArgs): Promise<void> {
           framing,
           scene,
         },
+        updatedAt: FieldValue.serverTimestamp(),
       }),
       usageRef.set(usagePayload, {merge: true}).catch((err) => {
         logger.warn("attachChatPhoto: usage update failed", {
@@ -260,7 +261,7 @@ async function runWithSanitizeRetry(args: {
 
 async function markFailed(responseRef: DocumentReference): Promise<void> {
   await responseRef
-    .update({imageFailed: true})
+    .update({imageFailed: true, updatedAt: FieldValue.serverTimestamp()})
     .catch((err) => {
       logger.warn("attachChatPhoto: imageFailed write failed", {
         err: String(err),
