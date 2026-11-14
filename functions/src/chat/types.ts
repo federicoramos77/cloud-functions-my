@@ -66,6 +66,8 @@ export interface ChatHistoryItem extends HistoryTurn {
   // are forwarded to the model in-flight only and never persisted server-side.
   imageBase64?: string;
   imageMimeType?: string;
+  /** ISO 8601 with offset: when the message was written on-device. */
+  sentAtISO?: string;
 }
 
 /**

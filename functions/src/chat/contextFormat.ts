@@ -178,7 +178,7 @@ export function describeGap(
   return {label: "over a month ago", isSessionBoundary: true};
 }
 
-function localDateKey(iso: string, tz: string): string {
+export function localDateKey(iso: string, tz: string): string {
   const fmt = new Intl.DateTimeFormat(FIXED_LOCALE, {
     timeZone: tz,
     year: "numeric",
@@ -194,7 +194,7 @@ function localDateKey(iso: string, tz: string): string {
   return `${y}-${m}-${d}`;
 }
 
-function daysBetweenDateKeys(a: string, b: string): number {
+export function daysBetweenDateKeys(a: string, b: string): number {
   // UTC parse is intentional — we just want the integer-day delta between
   // two YYYY-MM-DD strings derived already in the target tz.
   const aMs = Date.parse(`${a}T00:00:00Z`);

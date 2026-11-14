@@ -5,6 +5,7 @@ import {randomUUID} from "node:crypto";
 import {FieldValue, Timestamp, getFirestore} from "firebase-admin/firestore";
 import OpenAI from "openai";
 import {buildSystemPrompt, PersonaContextBlock} from "./buildSystemPrompt.js";
+import {gapMarker, tailTimingLine, turnStartISO} from "./historyTiming.js";
 import {
   ChatBubble,
   ChatHistoryItem,
@@ -83,7 +84,28 @@ function getOpenAI(): OpenAI {
   return openAIClient;
 }
 
-function validate(raw: unknown): ChatRequest {
+type Msg = OpenAI.Responses.EasyInputMessage;
+
+function historyMessage(m: ChatHistoryItem): Msg {
+  if (m.imageBase64 && m.imageMimeType) {
+    return {
+      role: m.role,
+      content: [
+        {type: "input_text", text: m.text || ""},
+        {
+          type: "input_image",
+          image_url: `data:${m.imageMimeType};base64,${m.imageBase64}`,
+          detail: "auto",
+        },
+      ],
+    };
+  }
+  return {role: m.role, content: m.text};
+}
+
+const ISO_8601_WITH_OFFSET = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/;
+
+export function validateChatRequest(raw: unknown): ChatRequest {
   if (raw === null || typeof raw !== "object") {
     throw new HttpsError("invalid-argument", "Chat input must be an object.");
   }
@@ -141,6 +163,9 @@ function validate(raw: unknown): ChatRequest {
     const h = item as Record<string, unknown>;
     if ((h.role !== "user" && h.role !== "assistant") || typeof h.text !== "string") continue;
     const entry: ChatHistoryItem = {role: h.role, text: h.text};
+    if (typeof h.sentAtISO === "string" && ISO_8601_WITH_OFFSET.test(h.sentAtISO.trim())) {
+      entry.sentAtISO = h.sentAtISO.trim();
+    }
     if (h.role === "user" &&
         typeof h.imageBase64 === "string" &&
         typeof h.imageMimeType === "string" &&
@@ -179,7 +204,7 @@ function validate(raw: unknown): ChatRequest {
   }
 
   const userNowISO = String(data.userNowISO ?? "").trim();
-  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/.test(userNowISO)) {
+  if (!ISO_8601_WITH_OFFSET.test(userNowISO)) {
     throw new HttpsError("invalid-argument", "userNowISO must be ISO 8601 with offset.");
   }
 
@@ -187,7 +212,7 @@ function validate(raw: unknown): ChatRequest {
   let lastMessageISO: string | undefined;
   if (typeof lastMessageRaw === "string" && lastMessageRaw.trim().length > 0) {
     const trimmed = lastMessageRaw.trim();
-    if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/.test(trimmed)) {
+    if (!ISO_8601_WITH_OFFSET.test(trimmed)) {
       throw new HttpsError("invalid-argument", "lastMessageISO must be ISO 8601 with offset when set.");
     }
     lastMessageISO = trimmed;
@@ -222,7 +247,7 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
       throw new HttpsError("unauthenticated", "Sign in first.");
     }
 
-    const input = validate(request.data);
+    const input = validateChatRequest(request.data);
 
     // Look up the persona's timezone. Personas created before this field
     // landed don't have one — resolve from currentCity using the user's
@@ -260,6 +285,8 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
       nowISO: input.userNowISO,
       minutesSinceLastMessage,
       lastMessageISO: input.lastMessageISO,
+      turnStartISO: turnStartISO(input.history),
+      tailTimingLine: tailTimingLine(input.history, input.userNowISO, input.userTimezone) ?? undefined,
     };
 
     const usageData = (usageSnap.data() ?? {}) as {
@@ -332,24 +359,14 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
     // a plain string for minimal payload. We type as the SDK's
     // `EasyInputMessage` because it allows both `string` and array content
     // and accepts the `assistant` role we use for replayed history items.
-    type Msg = OpenAI.Responses.EasyInputMessage;
     const messages: Msg[] = [
       {role: "system", content: systemPrompt},
-      ...input.history.map((m): Msg => {
-        if (m.imageBase64 && m.imageMimeType) {
-          return {
-            role: m.role,
-            content: [
-              {type: "input_text", text: m.text || ""},
-              {
-                type: "input_image",
-                image_url: `data:${m.imageMimeType};base64,${m.imageBase64}`,
-                detail: "auto",
-              },
-            ],
-          };
-        }
-        return {role: m.role, content: m.text};
+      ...input.history.flatMap((m, i): Msg[] => {
+        const previous = input.history[i - 1];
+        const marker = previous?.sentAtISO && m.sentAtISO ?
+          gapMarker(previous.sentAtISO, m.sentAtISO, input.userTimezone) :
+          null;
+        return marker ? [{role: "system", content: marker}, historyMessage(m)] : [historyMessage(m)];
       }),
     ];
 
