@@ -105,6 +105,12 @@ function historyMessage(m: ChatHistoryItem): Msg {
 
 const ISO_8601_WITH_OFFSET = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/;
 
+// The regex alone accepts impossible dates ("2026-13-45T99:99:99Z"), which
+// make Intl.DateTimeFormat throw further down.
+function isValidISO(value: string): boolean {
+  return ISO_8601_WITH_OFFSET.test(value) && !Number.isNaN(Date.parse(value));
+}
+
 export function validateChatRequest(raw: unknown): ChatRequest {
   if (raw === null || typeof raw !== "object") {
     throw new HttpsError("invalid-argument", "Chat input must be an object.");
@@ -163,7 +169,7 @@ export function validateChatRequest(raw: unknown): ChatRequest {
     const h = item as Record<string, unknown>;
     if ((h.role !== "user" && h.role !== "assistant") || typeof h.text !== "string") continue;
     const entry: ChatHistoryItem = {role: h.role, text: h.text};
-    if (typeof h.sentAtISO === "string" && ISO_8601_WITH_OFFSET.test(h.sentAtISO.trim())) {
+    if (typeof h.sentAtISO === "string" && isValidISO(h.sentAtISO.trim())) {
       entry.sentAtISO = h.sentAtISO.trim();
     }
     if (h.role === "user" &&
@@ -204,7 +210,7 @@ export function validateChatRequest(raw: unknown): ChatRequest {
   }
 
   const userNowISO = String(data.userNowISO ?? "").trim();
-  if (!ISO_8601_WITH_OFFSET.test(userNowISO)) {
+  if (!isValidISO(userNowISO)) {
     throw new HttpsError("invalid-argument", "userNowISO must be ISO 8601 with offset.");
   }
 
@@ -212,7 +218,7 @@ export function validateChatRequest(raw: unknown): ChatRequest {
   let lastMessageISO: string | undefined;
   if (typeof lastMessageRaw === "string" && lastMessageRaw.trim().length > 0) {
     const trimmed = lastMessageRaw.trim();
-    if (!ISO_8601_WITH_OFFSET.test(trimmed)) {
+    if (!isValidISO(trimmed)) {
       throw new HttpsError("invalid-argument", "lastMessageISO must be ISO 8601 with offset when set.");
     }
     lastMessageISO = trimmed;

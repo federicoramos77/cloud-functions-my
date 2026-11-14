@@ -30,3 +30,9 @@ test("invalid sentAtISO is dropped, request still validates", () => {
 test("missing sentAtISO stays undefined", () => {
   assert.equal(validateChatRequest(base()).history[0].sentAtISO, undefined);
 });
+
+test("regex-valid but impossible sentAtISO is dropped, request still validates", () => {
+  const req = validateChatRequest(base("2026-13-45T99:99:99Z"));
+  assert.equal(req.history.length, 1);
+  assert.equal(req.history[0].sentAtISO, undefined);
+});
