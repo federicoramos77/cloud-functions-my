@@ -358,11 +358,12 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
     });
 
     // Multimodal-friendly shape. A history entry that carries image bytes
-    // (only the latest user turn ever does) goes up as a `content` array so
+    // (only the unanswered tail does) goes up as a `content` array so
     // the chat model can actually look at the photo. Everything else stays as
-    // a plain string for minimal payload. We type as the SDK's
-    // `EasyInputMessage` because it allows both `string` and array content
-    // and accepts the `assistant` role we use for replayed history items.
+    // a plain string; a long silence between two items adds a system gap
+    // marker. We type as the SDK's `EasyInputMessage` because it allows both
+    // `string` and array content and accepts the `assistant` role we use for
+    // replayed history items.
     const messages: Msg[] = [
       {role: "system", content: systemPrompt},
       ...input.history.flatMap((m, i): Msg[] => {

@@ -121,8 +121,8 @@ function buildContextBlock(c: PersonaContextBlock): string {
     const gap = describeGap(c.lastMessageISO, c.turnStartISO ?? c.nowISO, c.userTimezone);
     if (gap !== null) {
       const directive = gap.isSessionBoundary ?
-        // Encodes the human reflex after a sleep / multi-hour break: react
-        // to whatever the user just sent first, on its own terms. Don't
+        // Encodes the human reflex after a sleep / multi-hour break before
+        // their turn began: react to what they sent, on its own terms. Don't
         // glue this new message onto the previous topic as if no time
         // passed. A brief acknowledgement of the gap ("morning") is
         // optional, never forced.
