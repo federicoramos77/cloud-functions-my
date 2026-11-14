@@ -43,16 +43,22 @@ export function decideClaim(
   return {kind: "alreadyClaimed"};
 }
 
+export type ClaimOutcome = ClaimDecision | {kind: "capped"};
+
+// The cap applies only to a turn that would start generating: a retried
+// kickoff of a turn already claimed or answered must attach, not be capped.
 export async function claimResponseDoc(
   ref: FirebaseFirestore.DocumentReference,
   userMessageId: string,
   nowMs: number,
-  ttlMs: number
-): Promise<ClaimDecision> {
-  return ref.firestore.runTransaction(async (tx) => {
+  ttlMs: number,
+  capped: boolean
+): Promise<ClaimOutcome> {
+  return ref.firestore.runTransaction(async (tx): Promise<ClaimOutcome> => {
     const snap = await tx.get(ref);
     const decision = decideClaim(toExistingResponse(snap.data()), nowMs);
     if (decision.kind === "alreadyClaimed") return decision;
+    if (capped) return {kind: "capped"};
     tx.set(ref, {
       responseId: userMessageId,
       userMessageId,

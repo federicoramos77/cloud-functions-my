@@ -56,7 +56,7 @@ function fakeRef(data: Record<string, unknown> | undefined) {
 
 test("claimResponseDoc: create writes a full generating doc", async () => {
   const {ref, writes} = fakeRef(undefined);
-  const decision = await claimResponseDoc(ref, "msg-1", now, 7 * 24 * 60 * min);
+  const decision = await claimResponseDoc(ref, "msg-1", now, 7 * 24 * 60 * min, false);
   assert.deepEqual(decision, {kind: "create"});
   assert.equal(writes.length, 1);
   assert.equal(writes[0].responseId, "msg-1");
@@ -70,13 +70,37 @@ test("claimResponseDoc: create writes a full generating doc", async () => {
 
 test("claimResponseDoc: reclaim overwrites with attempt + 1", async () => {
   const {ref, writes} = fakeRef({status: "error", attempt: 1});
-  const decision = await claimResponseDoc(ref, "msg-1", now, min);
+  const decision = await claimResponseDoc(ref, "msg-1", now, min, false);
   assert.deepEqual(decision, {kind: "reclaim", attempt: 2});
   assert.equal(writes[0].attempt, 2);
 });
 
 test("claimResponseDoc: fresh claim writes nothing", async () => {
   const {ref, writes} = fakeRef({status: "generating", attempt: 1, claimedAt: Timestamp.fromMillis(now - min)});
-  assert.deepEqual(await claimResponseDoc(ref, "msg-1", now, min), {kind: "alreadyClaimed"});
+  assert.deepEqual(await claimResponseDoc(ref, "msg-1", now, min, false), {kind: "alreadyClaimed"});
+  assert.equal(writes.length, 0);
+});
+
+test("claimResponseDoc: capped turn without a doc is refused and writes nothing", async () => {
+  const {ref, writes} = fakeRef(undefined);
+  assert.deepEqual(await claimResponseDoc(ref, "msg-1", now, min, true), {kind: "capped"});
+  assert.equal(writes.length, 0);
+});
+
+test("claimResponseDoc: capped retry of a live claim still attaches", async () => {
+  const {ref, writes} = fakeRef({status: "generating", attempt: 1, claimedAt: Timestamp.fromMillis(now - min)});
+  assert.deepEqual(await claimResponseDoc(ref, "msg-1", now, min, true), {kind: "alreadyClaimed"});
+  assert.equal(writes.length, 0);
+});
+
+test("claimResponseDoc: capped retry of a finished turn still attaches", async () => {
+  const {ref, writes} = fakeRef({status: "done", attempt: 1, claimedAt: Timestamp.fromMillis(now - min)});
+  assert.deepEqual(await claimResponseDoc(ref, "msg-1", now, min, true), {kind: "alreadyClaimed"});
+  assert.equal(writes.length, 0);
+});
+
+test("claimResponseDoc: capped turn with an errored doc is refused, not reclaimed", async () => {
+  const {ref, writes} = fakeRef({status: "error", attempt: 1});
+  assert.deepEqual(await claimResponseDoc(ref, "msg-1", now, min, true), {kind: "capped"});
   assert.equal(writes.length, 0);
 });

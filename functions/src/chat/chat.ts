@@ -303,17 +303,6 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
     const messagesToday = usageData.dailyMessages?.[today] ?? 0;
     const imagesToday = usageData.dailyImages?.[today] ?? 0;
 
-    if (messagesToday >= DAILY_MESSAGE_CAP) {
-      logger.warn("chat: daily message cap hit", {uid, messagesToday});
-      // Don't create a response doc — the client surfaces the error from
-      // the callable itself, no need for a Firestore round-trip.
-      return {
-        ok: false,
-        errorCode: "daily_message_limit",
-        errorMessage: "Your friend is taking a break, try again tomorrow.",
-      };
-    }
-
     // The doc key is the client-supplied userMessageId. iOS attaches its
     // snapshot listener on this path BEFORE invoking the callable, so each
     // per-bubble update fires the listener in real time instead of all at
@@ -325,11 +314,21 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
       responseRef,
       input.userMessageId,
       Date.now(),
-      RESPONSE_DOC_TTL_MS
+      RESPONSE_DOC_TTL_MS,
+      messagesToday >= DAILY_MESSAGE_CAP
     );
     if (claim.kind === "alreadyClaimed") {
       logger.info("chat: already claimed", {uid, responseId});
       return {ok: true, responseId, alreadyClaimed: true};
+    }
+    if (claim.kind === "capped") {
+      logger.warn("chat: daily message cap hit", {uid, messagesToday});
+      // No response doc — the client surfaces the error from the callable.
+      return {
+        ok: false,
+        errorCode: "daily_message_limit",
+        errorMessage: "Your friend is taking a break, try again tomorrow.",
+      };
     }
 
     getFirestore()
