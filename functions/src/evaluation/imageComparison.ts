@@ -2,7 +2,7 @@ import {randomUUID} from "node:crypto";
 import {buildReferencePrompt} from "../persona/referencePrompt.js";
 import {buildChatPhotoPrompt} from "../chat/photoPrompt.js";
 import {PRESET_CATALOG} from "../persona/presetCatalog.js";
-import {CURRENT_IMAGE_MODEL} from "../persona/imageModel.js";
+import {PERSONA_IMAGE_MODEL} from "../persona/imageModel.js";
 
 export interface ComparisonRequest {
   candidateModel: string;
@@ -28,7 +28,7 @@ export function parseComparisonRequest(raw: unknown): ComparisonRequest {
   const candidateModel = data.candidateModel;
   if (typeof candidateModel !== "string" ||
       !/^[a-z0-9][a-z0-9-]*\/[a-z0-9][a-z0-9._-]*$/.test(candidateModel) ||
-      candidateModel.length > 160 || candidateModel === CURRENT_IMAGE_MODEL) {
+      candidateModel.length > 160 || candidateModel === PERSONA_IMAGE_MODEL) {
     throw new Error("candidateModel must be a different Replicate owner/model ID.");
   }
   const presetId = data.presetId ?? "mei-lin";
@@ -106,7 +106,7 @@ export async function runImageComparison(
 ): Promise<ComparisonReport> {
   // Resolve and validate BOTH schemas before spending on any predictions.
   const specs = await Promise.all([
-    deps.resolve(CURRENT_IMAGE_MODEL), deps.resolve(request.candidateModel),
+    deps.resolve(PERSONA_IMAGE_MODEL), deps.resolve(request.candidateModel),
   ]);
   const preset = PRESET_CATALOG.find((p) => p.presetId === request.presetId);
   if (!preset) throw new Error("Unknown presetId.");

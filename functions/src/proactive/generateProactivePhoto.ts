@@ -6,6 +6,7 @@ import {
   runReplicateImage,
   SensitiveContentError,
 } from "../persona/personaImageGen.js";
+import {CHAT_PHOTO_MODEL} from "../persona/imageModel.js";
 import {downloadPersonaReferenceAsDataURI} from "../persona/personaReference.js";
 import {sanitizeChatScene} from "../persona/personaPromptSanitizer.js";
 import {buildChatPhotoPrompt} from "../chat/photoPrompt.js";
@@ -42,7 +43,7 @@ export interface GenerateProactivePhotoArgs {
    *  inside the same TTL window render the same clothes. */
   outfit: string;
   /** Optional same-bucket anchor image (data URI). When provided, the
-   *  prompt switches to the two-reference variant so gpt-image-2 matches
+   *  prompt switches to the two-reference variant so the image model matches
    *  the prior photo's clothing visually as well as via the outfit text. */
   outfitAnchorURI: string | null;
   uid: string;
@@ -79,6 +80,7 @@ export async function generateProactivePhoto(
     [referenceURI];
   const hasAnchor = outfitAnchorURI !== null;
   const baseOpts = {
+    model: CHAT_PHOTO_MODEL,
     aspectRatio: "2:3" as const,
     quality: "low" as const,
     inputImages,
@@ -87,7 +89,7 @@ export async function generateProactivePhoto(
 
   // Mirror generateChatPhoto's sanitize-retry: try the model-supplied
   // scene first, fall back to an OpenAI-rewritten safe variant once if
-  // gpt-image-2 flags it.
+  // the image model flags it.
   let rawBytes: Buffer;
   try {
     rawBytes = await runReplicateImage(replicate, {

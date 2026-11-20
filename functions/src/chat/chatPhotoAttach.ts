@@ -8,6 +8,7 @@ import {
   runReplicateImage,
   SensitiveContentError,
 } from "../persona/personaImageGen.js";
+import {CHAT_PHOTO_MODEL} from "../persona/imageModel.js";
 import {
   downloadPersonaReferenceAsDataURI,
   saveOutfitAnchor,
@@ -238,6 +239,7 @@ async function runWithSanitizeRetry(args: {
 }): Promise<Buffer> {
   const {uid, openai, replicate, scene, build, inputImages, quality} = args;
   const baseOpts = {
+    model: CHAT_PHOTO_MODEL,
     aspectRatio: "2:3" as const,
     quality,
     inputImages,

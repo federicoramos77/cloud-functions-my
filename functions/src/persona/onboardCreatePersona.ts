@@ -16,6 +16,7 @@ import {
   savePersonaImage,
   SensitiveContentError,
 } from "./personaImageGen.js";
+import {PERSONA_IMAGE_MODEL} from "./imageModel.js";
 import {bytesToDataURI} from "./personaReference.js";
 import {generateBackstory} from "./generateBackstory.js";
 import {generateWardrobe} from "./generateWardrobe.js";
@@ -129,6 +130,7 @@ async function generateReferenceWithSanitizeRetry(args: {
   const {replicate, openai, input, uid} = args;
   try {
     return await runReplicateImage(replicate, {
+      model: PERSONA_IMAGE_MODEL,
       prompt: buildReferencePrompt(input),
       aspectRatio: "3:2",
       quality: "medium",
@@ -150,6 +152,7 @@ async function generateReferenceWithSanitizeRetry(args: {
       appearancePrompt: sanitizedAppearance,
     };
     return await runReplicateImage(replicate, {
+      model: PERSONA_IMAGE_MODEL,
       prompt: buildReferencePrompt(retryInput),
       aspectRatio: "3:2",
       quality: "medium",
@@ -274,6 +277,7 @@ async function runOnboard(args: {
     let headshotThumbnail: string | undefined;
     const images = await Promise.allSettled([
       runReplicateImage(replicate, {
+        model: PERSONA_IMAGE_MODEL,
         prompt: buildHeadshotPrompt(input),
         aspectRatio: "1:1",
         quality: "low",
@@ -284,6 +288,7 @@ async function runOnboard(args: {
         return saveImage({uid, bytes, kind: "headshot"});
       }),
       runReplicateImage(replicate, {
+        model: PERSONA_IMAGE_MODEL,
         prompt: buildFullBodyPrompt(input),
         aspectRatio: "2:3",
         quality: "low",
