@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import {
   ComparisonDependencies, ComparisonReport, parseComparisonRequest, runImageComparison,
 } from "./imageComparison.js";
-import {CURRENT_IMAGE_MODEL} from "../persona/imageModel.js";
+import {PERSONA_IMAGE_MODEL} from "../persona/imageModel.js";
 import {validateImageSchema} from "./replicateComparison.js";
 
 const request = parseComparisonRequest({candidateModel: "openai/gpt-image-2.5-sunburst"});
@@ -35,7 +35,7 @@ test("comparison uses production prompts and each model's own sheet, without sto
   const report = await runImageComparison(request, deps);
   assert.equal(report.status, "succeeded");
   assert.equal(calls.length, 4);
-  assert.equal(calls[0].model, CURRENT_IMAGE_MODEL);
+  assert.equal(calls[0].model, PERSONA_IMAGE_MODEL);
   assert.equal(calls[0].input.prompt, calls[2].input.prompt);
   assert.equal(calls[1].input.prompt, calls[3].input.prompt);
   assert.equal(calls[0].input.quality, "medium");
@@ -55,7 +55,7 @@ test("reference failure skips dependent chat while still comparing the other mod
   const {deps, calls} = fixture();
   const generate = deps.generate;
   deps.generate = async (spec, input) => {
-    if (spec.model === CURRENT_IMAGE_MODEL) throw new Error("provider failure");
+    if (spec.model === PERSONA_IMAGE_MODEL) throw new Error("provider failure");
     return generate(spec, input);
   };
   const report = await runImageComparison(request, deps);
@@ -80,7 +80,7 @@ test("chat failure preserves the sheet and continues with the candidate", async 
   const {deps} = fixture();
   const generate = deps.generate;
   deps.generate = async (spec, input) => {
-    if (spec.model === CURRENT_IMAGE_MODEL && input.input_images) throw new Error("edit failed");
+    if (spec.model === PERSONA_IMAGE_MODEL && input.input_images) throw new Error("edit failed");
     return generate(spec, input);
   };
   const report = await runImageComparison(request, deps);
@@ -91,7 +91,7 @@ test("chat failure preserves the sheet and continues with the candidate", async 
 });
 
 test("request validation rejects arbitrary URLs, current model, invalid presets, and unknown controls", () => {
-  for (const raw of [null, [], {}, {candidateModel: CURRENT_IMAGE_MODEL},
+  for (const raw of [null, [], {}, {candidateModel: PERSONA_IMAGE_MODEL},
     {candidateModel: "https://example.com/model"}, {...request, presetId: "missing"},
     {...request, scene: ""}, {...request, outfit: "x".repeat(1201)},
     {...request, number_of_images: 100}]) {

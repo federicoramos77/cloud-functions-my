@@ -41,7 +41,7 @@ export function bytesToDataURI(bytes: Buffer): string {
 // successful chat photo of a given (persona-local day, outfit bucket)
 // uploads its bytes here; subsequent same-day, same-bucket photos
 // download these bytes and feed them as a SECOND `input_images` entry to
-// gpt-image-2 so the rendered clothing stays visually identical (the
+// the chat photo model so the rendered clothing stays visually identical (the
 // outfit text alone is not enough — see issue write-up).
 //
 // Naming: `outfit-anchor-<bucket>.webp` (no random suffix). Overwriting

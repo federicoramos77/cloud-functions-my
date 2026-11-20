@@ -84,7 +84,7 @@ export async function sanitizeAppearancePrompt(args: {
 }
 
 /**
- * Rewrites a chat photo scene description so it passes gpt-image-2 content
+ * Rewrites a chat photo scene description so it passes the image model's content
  * moderation. Used as a one-shot fallback after E005 on chat-time photo
  * generation. The scene comes from the persona LLM, so most rewrites just
  * tone down framing rather than change intent.
