@@ -3,13 +3,14 @@ import {randomUUID} from "node:crypto";
 import {getStorage} from "firebase-admin/storage";
 import {HttpsError} from "firebase-functions/v2/https";
 import * as logger from "firebase-functions/logger";
-import {CURRENT_IMAGE_MODEL as REPLICATE_MODEL} from "./imageModel.js";
+import {ImageModel, PERSONA_IMAGE_MODEL} from "./imageModel.js";
 
 export type AspectRatio = "1:1" | "3:2" | "2:3";
 export type Quality = "low" | "medium" | "high" | "auto";
 export type PersonaImageKind = "reference" | "headshot" | "fullbody";
 
 export interface ReplicateRunOpts {
+  model: ImageModel;
   prompt: string;
   aspectRatio: AspectRatio;
   quality: Quality;
@@ -17,7 +18,7 @@ export interface ReplicateRunOpts {
   uid: string;
 }
 
-// Thrown when gpt-image-2 flags input or output as sensitive (Replicate
+// Thrown when the image model flags input or output as sensitive (Replicate
 // error code E005). Callers can choose to sanitize-and-retry instead of
 // surfacing a generic failure.
 export class SensitiveContentError extends Error {
@@ -76,7 +77,7 @@ export async function runReplicateImage(
   const maxAttempts = TRANSIENT_RETRY_DELAYS_MS.length + 1;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
-      const outputs = await replicate.run(REPLICATE_MODEL, {
+      const outputs = await replicate.run(opts.model, {
         input: {
           prompt: opts.prompt,
           aspect_ratio: opts.aspectRatio,
@@ -100,6 +101,7 @@ export async function runReplicateImage(
       if (isSensitiveContentError(err)) {
         logger.warn("Replicate flagged content as sensitive", {
           uid: opts.uid,
+          model: opts.model,
           attempt,
           err: errorMessage(err),
         });
@@ -109,6 +111,7 @@ export async function runReplicateImage(
         const delayMs = TRANSIENT_RETRY_DELAYS_MS[attempt - 1];
         logger.warn("Replicate transient error, retrying", {
           uid: opts.uid,
+          model: opts.model,
           attempt,
           delayMs,
           err: errorMessage(err),
@@ -118,6 +121,7 @@ export async function runReplicateImage(
       }
       logger.error("Replicate run failed", {
         uid: opts.uid,
+        model: opts.model,
         attempt,
         err: errorMessage(err),
       });
@@ -164,7 +168,7 @@ export async function savePersonaImage(opts: {
     metadata: {
       metadata: {
         uid: opts.uid,
-        source: REPLICATE_MODEL,
+        source: PERSONA_IMAGE_MODEL,
         kind: `persona-${opts.kind}`,
         firebaseStorageDownloadTokens: downloadToken,
       },

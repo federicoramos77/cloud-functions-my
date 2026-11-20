@@ -1,8 +1,16 @@
 # Image model comparisons
 
-`compareImageModels` compares the production image model in
-`functions/src/persona/imageModel.ts` against a supplied Replicate model ID.
-It never switches the production model or writes user persona/chat documents.
+Production uses two models, set in `functions/src/persona/imageModel.ts`:
+
+| Constant | Model | Used for |
+| --- | --- | --- |
+| `PERSONA_IMAGE_MODEL` | `openai/gpt-image-2` | Reference sheet, headshot, full body (onboarding, regenerate, presets) |
+| `CHAT_PHOTO_MODEL` | `openai/gpt-image-2.6-flare` | Chat photos (selfie and POV) and proactive photos |
+
+`compareImageModels` compares `PERSONA_IMAGE_MODEL`, end to end, against a
+supplied Replicate model ID. Its baseline chat step therefore uses
+`gpt-image-2`, not the production chat model. It never switches a production
+model or writes user persona/chat documents.
 
 Each invocation generates four images: a persona reference sheet and one
 identity-conditioned chat selfie for each model. Each model receives its own
@@ -118,3 +126,42 @@ This is one persona and scene per model per run, not a statistical benchmark or
 an identity-similarity score. Headshots, full-body portrait derivations, POV
 photos, repeated outfit anchors, moderation retries, and multiple demographics
 are outside this initial test. Production image selection remains GPT Image 2.
+
+## GPT Image 2.6 Flare — 2026-11-20
+
+`openai/gpt-image-2.6-flare` (Replicate version from 2026-11-17) passed the
+harness schema check unchanged. Artifacts are in
+`artifacts/image-model-comparisons/2026-11-20/flare-2.6/`. The quality and
+cross-model runs below reused the harness provider and prompts from a one-off
+script, with the same persona, scene and outfit.
+
+| Run | Reference sheet | Chat image | Chat wall time |
+| --- | --- | --- | ---: |
+| Harness baseline | `gpt-image-2` medium (41.6s) | `gpt-image-2` low | 24.0s |
+| Harness candidate | 2.6 Flare medium (11.8s) | 2.6 Flare low | 9.5s |
+| Chat quality | 2.6 Flare sheet | 2.6 Flare medium | 12.5s |
+| Chat quality | 2.6 Flare sheet | 2.6 Flare high | 49.8s |
+| **Production pairing** | `gpt-image-2` sheet | 2.6 Flare low | 14.2s (7.4s inference) |
+| Outfit anchor, new scene | `gpt-image-2` sheet + previous Flare photo | 2.6 Flare low | 11.3s |
+| POV, no sheet | — | `gpt-image-2` medium | 26.9s |
+| POV, no sheet | — | 2.6 Flare medium | 9.6s |
+
+Visual review:
+
+- Both sheets had five labeled body views and eight labeled expressions.
+- Flare's chat photos looked more like real phone photos (skin texture, mixed
+  light, busier background), but drawn from Flare's own sheet the face looked
+  older than the sheet at every quality. Medium and high did not fix it; at the
+  app's 720px preview, high was hard to tell from medium.
+- Flare low, conditioned on the `gpt-image-2` sheet, kept the sheet's face, hair
+  and glasses as closely as `gpt-image-2` did, with Flare's phone-photo look.
+  The drift came from Flare's sheet, not its chat rendering.
+- With the previous photo as a second input (the same-day outfit anchor), a
+  new scene kept the same face, glasses, sweater, T-shirt and earrings.
+- POV photos were comparable; Flare's was more composed.
+
+Decision: persona images stay on `gpt-image-2`; chat and proactive photos
+move to 2.6 Flare at their existing quality (selfie low, POV medium).
+One persona and one scene per step, so this is a visual check, not a
+benchmark. Flare's E005 sensitive-content error was not exercised; the
+sanitize-and-retry path assumes it matches `gpt-image-2`.

@@ -12,6 +12,7 @@ import {
   savePersonaImage,
   SensitiveContentError,
 } from "./personaImageGen.js";
+import {PERSONA_IMAGE_MODEL} from "./imageModel.js";
 import {
   deletePersonaDerivedAssets,
   downloadPersonaReferenceAsDataURI,
@@ -85,6 +86,7 @@ export const regeneratePersonaImages = onCall(
       logger.info("regeneratePersonaImages: generating headshot + full body", {uid});
       const [headshotBytes, fullBodyBytes] = await Promise.all([
         runReplicateImage(replicate, {
+          model: PERSONA_IMAGE_MODEL,
           prompt: buildHeadshotPrompt(persona),
           aspectRatio: "1:1",
           quality: "low",
@@ -92,6 +94,7 @@ export const regeneratePersonaImages = onCall(
           uid,
         }),
         runReplicateImage(replicate, {
+          model: PERSONA_IMAGE_MODEL,
           prompt: buildFullBodyPrompt(persona),
           aspectRatio: "2:3",
           quality: "low",
