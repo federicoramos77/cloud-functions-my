@@ -1,19 +1,20 @@
 import {randomUUID} from "node:crypto";
 import {defineSecret} from "firebase-functions/params";
 import OpenAI from "openai";
-import {buildProactiveSystemPrompt} from "./buildProactiveSystemPrompt.js";
+import {buildProactiveSystemPrompt, SKIP_MARKER} from "./buildProactiveSystemPrompt.js";
+import {messagesSinceUserReply} from "./novelty.js";
 import {
   ProactiveArchetype,
   ProactiveBubble,
   ProactiveImageHint,
 } from "./types.js";
-import {PersonaContext} from "../chat/types.js";
+import {HistoryTurn, PersonaContext} from "../chat/types.js";
 
 export const OPENAI_API_KEY = defineSecret("OPENAI_API_KEY");
 const OPENAI_MODEL = "gpt-5.4-mini";
 
 let openAIClient: OpenAI | undefined;
-function getOpenAI(): OpenAI {
+export function getOpenAI(): OpenAI {
   if (!openAIClient) {
     openAIClient = new OpenAI({apiKey: OPENAI_API_KEY.value()});
   }
@@ -26,22 +27,19 @@ export interface GenerateProactiveBubblesArgs {
   // Already resolved by the caller from the lifeClock doc (or null when
   // archetype != "lived-experience"). The helper doesn't touch Firestore.
   livedEvent: {summary: string; tag: string} | null;
-  history: Array<{role: "user" | "assistant"; text: string}>;
+  history: HistoryTurn[];
   memories: string[];
   personaSelfFacts: string[];
   // Forwarded to OpenAI's `user` field for per-end-user abuse tracking.
   uid: string;
 }
 
-export interface GenerateProactiveBubblesResult {
-  bubbles: ProactiveBubble[];
+export interface ProactiveDraft {
+  bubbleTexts: string[];
   // Present when `archetype === "photo-moment"` and the model emitted a
   // `[snap: ...]` line. Server-internal only — the cron consumes it to
   // drive image gen and never persists it on the response doc.
   imageHint: ProactiveImageHint | null;
-  // For logging only — useful when traces need to match back to OpenAI's
-  // request log.
-  openAIResponseId: string;
 }
 
 /**
@@ -60,17 +58,19 @@ export class ProactiveGenerationError extends Error {
  * Streams a proactive opening from OpenAI's Responses API and splits the
  * result into client-paced bubbles. Pure transform: no Firestore reads
  * or writes — the caller resolves inputs (persona, archetype, lived
- * event, history) and handles persistence after this returns.
+ * event, history) and handles persistence after this returns. Resolves to
+ * null when the persona chooses to stay quiet.
  */
 export async function generateProactiveBubbles(
   args: GenerateProactiveBubblesArgs
-): Promise<GenerateProactiveBubblesResult> {
+): Promise<ProactiveDraft | null> {
   const systemPrompt = buildProactiveSystemPrompt(
     args.persona,
     args.archetype,
     args.livedEvent,
     args.memories,
-    args.personaSelfFacts
+    args.personaSelfFacts,
+    messagesSinceUserReply(args.history)
   );
 
   type Msg = {role: "system" | "user" | "assistant"; content: string};
@@ -85,12 +85,12 @@ export async function generateProactiveBubbles(
       content:
         "[system] Please write your proactive opening message now, " +
         "following the archetype directive in the system prompt above. " +
-        "Output 1-3 bubbles separated by blank lines. No preamble.",
+        `Output 1-3 bubbles separated by blank lines, or exactly ${SKIP_MARKER} ` +
+        "if you have nothing new to say. No preamble.",
     },
   ];
 
   let fullText = "";
-  let openAIResponseId = "";
   try {
     const stream = await getOpenAI().responses.create({
       model: OPENAI_MODEL,
@@ -102,9 +102,6 @@ export async function generateProactiveBubbles(
       switch (event.type) {
       case "response.output_text.delta":
         fullText += event.delta;
-        break;
-      case "response.completed":
-        openAIResponseId = event.response.id;
         break;
       case "response.failed":
       case "response.incomplete":
@@ -120,26 +117,32 @@ export async function generateProactiveBubbles(
     throw new ProactiveGenerationError("Couldn't generate the message.", err);
   }
 
-  // Strip the `[snap: ...]` marker (if any) before bubble splitting so it
-  // never lands inside a user-visible bubble. Only the photo-moment
-  // archetype is instructed to emit it; bubbles from other archetypes
-  // will never contain one.
-  const {cleaned, imageHint} = extractSnapMarker(fullText);
-
-  const bubbleTexts = splitIntoBubbles(cleaned);
-  if (bubbleTexts.length === 0) {
+  const draft = parseProactiveOutput(fullText);
+  if (draft?.bubbleTexts.length === 0) {
     throw new ProactiveGenerationError("Empty model output.");
   }
+  return draft;
+}
 
-  const bubbles: ProactiveBubble[] = bubbleTexts.map((text, idx) => ({
+export function parseProactiveOutput(text: string): ProactiveDraft | null {
+  const {cleaned, imageHint} = extractSnapMarker(text);
+  const bubbleTexts = splitIntoBubbles(cleaned);
+  if (bubbleTexts.some((bubble) => SKIP_PATTERN.test(bubble))) {
+    return null;
+  }
+  return {bubbleTexts, imageHint};
+}
+
+const SKIP_PATTERN = /^\[\s*skip\s*\]$/i;
+
+export function toProactiveBubbles(bubbleTexts: string[]): ProactiveBubble[] {
+  return bubbleTexts.map((text, idx) => ({
     id: randomUUID(),
     text,
     // Pacing baseline: ~1.4s for the first bubble, then per-bubble extra
     // proportional to length (capped). Client may override on display.
     displayDelayMs: 1400 + idx * Math.min(2200, 200 + text.length * 28),
   }));
-
-  return {bubbles, imageHint, openAIResponseId};
 }
 
 // Pulls the trailing `[snap: <scene>]` line out of the model output.

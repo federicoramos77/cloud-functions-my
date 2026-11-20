@@ -1,6 +1,7 @@
 import {onCall, HttpsError} from "firebase-functions/v2/https";
 import {getFirestore, Timestamp} from "firebase-admin/firestore";
 import * as logger from "firebase-functions/logger";
+import {mirrorToLifeClock} from "./lifeClockOps.js";
 import {validateContextBundle} from "./validateProactiveContext.js";
 import {ProactiveContextDoc, SetProactiveContextResponse} from "./types.js";
 
@@ -40,6 +41,12 @@ export const setProactiveContext = onCall(
     };
 
     await getFirestore().doc(`users/${uid}/proactiveContext/main`).set(doc);
+    // The local persona is authoritative. Settings can change the pace
+    // after creation, so refresh the scheduler's mirror on every snapshot.
+    // Only this preference changes; cooldowns and unanswered counts survive.
+    await mirrorToLifeClock(uid, {
+      textingFrequency: bundle.persona.textingFrequency,
+    });
 
     logger.info("[proactiveContext] set", {
       uid,

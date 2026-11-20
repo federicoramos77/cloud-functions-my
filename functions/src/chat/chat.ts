@@ -5,6 +5,7 @@ import {randomUUID} from "node:crypto";
 import {FieldValue, Timestamp, getFirestore} from "firebase-admin/firestore";
 import OpenAI from "openai";
 import {buildSystemPrompt, PersonaContextBlock} from "./buildSystemPrompt.js";
+import {gapMarker, tailTimingLine, turnStartISO} from "./historyTiming.js";
 import {
   ChatBubble,
   ChatHistoryItem,
@@ -13,6 +14,7 @@ import {
   ChatResponseDocBubble,
   ChatSelfFactCandidate,
   ChatUserFactCandidate,
+  MAX_HISTORY,
   PersonaContext,
   SelfFactKind,
   SELF_FACT_KINDS,
@@ -41,20 +43,19 @@ import {sendChatBubblePush} from "../push/sendChatBubblePush.js";
 import {readFcmToken} from "../push/fcmTokenManagement.js";
 import {makeReplicateClient} from "../persona/personaImageGen.js";
 import {attachChatPhoto} from "./chatPhotoAttach.js";
+import {recordChatExchange} from "../proactive/contextHistory.js";
+import {claimResponseDoc} from "./claimResponse.js";
+import {updateIfExists} from "./updateIfExists.js";
 const OPENAI_API_KEY = defineSecret("OPENAI_API_KEY");
 const REPLICATE_API_TOKEN = defineSecret("REPLICATE_API_TOKEN");
-const OPENAI_MODEL = "gpt-5.4";
-// Cap the rolling history we feed the model — older context gets truncated
-// from the front. The client may send more, but we only forward the tail.
-const MAX_HISTORY = 40;
+const OPENAI_MODEL = "gpt-6.1-sol";
 // Cap on inbound persona self-facts. Client also caps locally; server cap
 // is a defensive belt-and-suspenders.
 const MAX_PERSONA_SELF_FACTS = 100;
-// Backstop TTL for the response doc. The iOS client deletes the doc as soon
-// as `status: "done"` is observed and bubbles are persisted to SwiftData,
-// but a force-kill or network drop mid-delivery would leave the doc
-// orphaned. Firestore TTL on `expiresAt` cleans those up.
-const RESPONSE_DOC_TTL_MS = 60 * 60 * 1000;
+// The iOS client deletes the doc once bubbles are persisted to SwiftData;
+// the 7-day TTL on `expiresAt` covers users who open the app long after the
+// reply landed (or never collect it).
+const RESPONSE_DOC_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 // Presence freshness window: we treat the user as "in foreground" only if
 // their iOS app updated the presence doc within this window. Anything
 // staler is treated as backgrounded so a force-killed install doesn't
@@ -84,7 +85,34 @@ function getOpenAI(): OpenAI {
   return openAIClient;
 }
 
-function validate(raw: unknown): ChatRequest {
+type Msg = OpenAI.Responses.EasyInputMessage;
+
+function historyMessage(m: ChatHistoryItem): Msg {
+  if (m.imageBase64 && m.imageMimeType) {
+    return {
+      role: m.role,
+      content: [
+        {type: "input_text", text: m.text || ""},
+        {
+          type: "input_image",
+          image_url: `data:${m.imageMimeType};base64,${m.imageBase64}`,
+          detail: "auto",
+        },
+      ],
+    };
+  }
+  return {role: m.role, content: m.text};
+}
+
+const ISO_8601_WITH_OFFSET = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/;
+
+// The regex alone accepts impossible dates ("2026-13-45T99:99:99Z"), which
+// make Intl.DateTimeFormat throw further down.
+function isValidISO(value: string): boolean {
+  return ISO_8601_WITH_OFFSET.test(value) && !Number.isNaN(Date.parse(value));
+}
+
+export function validateChatRequest(raw: unknown): ChatRequest {
   if (raw === null || typeof raw !== "object") {
     throw new HttpsError("invalid-argument", "Chat input must be an object.");
   }
@@ -142,6 +170,9 @@ function validate(raw: unknown): ChatRequest {
     const h = item as Record<string, unknown>;
     if ((h.role !== "user" && h.role !== "assistant") || typeof h.text !== "string") continue;
     const entry: ChatHistoryItem = {role: h.role, text: h.text};
+    if (typeof h.sentAtISO === "string" && isValidISO(h.sentAtISO.trim())) {
+      entry.sentAtISO = h.sentAtISO.trim();
+    }
     if (h.role === "user" &&
         typeof h.imageBase64 === "string" &&
         typeof h.imageMimeType === "string" &&
@@ -180,7 +211,7 @@ function validate(raw: unknown): ChatRequest {
   }
 
   const userNowISO = String(data.userNowISO ?? "").trim();
-  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/.test(userNowISO)) {
+  if (!isValidISO(userNowISO)) {
     throw new HttpsError("invalid-argument", "userNowISO must be ISO 8601 with offset.");
   }
 
@@ -188,7 +219,7 @@ function validate(raw: unknown): ChatRequest {
   let lastMessageISO: string | undefined;
   if (typeof lastMessageRaw === "string" && lastMessageRaw.trim().length > 0) {
     const trimmed = lastMessageRaw.trim();
-    if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/.test(trimmed)) {
+    if (!isValidISO(trimmed)) {
       throw new HttpsError("invalid-argument", "lastMessageISO must be ISO 8601 with offset when set.");
     }
     lastMessageISO = trimmed;
@@ -223,7 +254,7 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
       throw new HttpsError("unauthenticated", "Sign in first.");
     }
 
-    const input = validate(request.data);
+    const input = validateChatRequest(request.data);
 
     // Look up the persona's timezone. Personas created before this field
     // landed don't have one — resolve from currentCity using the user's
@@ -261,6 +292,8 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
       nowISO: input.userNowISO,
       minutesSinceLastMessage,
       lastMessageISO: input.lastMessageISO,
+      turnStartISO: turnStartISO(input.history),
+      tailTimingLine: tailTimingLine(input.history, input.userNowISO, input.userTimezone) ?? undefined,
     };
 
     const usageData = (usageSnap.data() ?? {}) as {
@@ -271,17 +304,6 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
     const messagesToday = usageData.dailyMessages?.[today] ?? 0;
     const imagesToday = usageData.dailyImages?.[today] ?? 0;
 
-    if (messagesToday >= DAILY_MESSAGE_CAP) {
-      logger.warn("chat: daily message cap hit", {uid, messagesToday});
-      // Don't create a response doc — the client surfaces the error from
-      // the callable itself, no need for a Firestore round-trip.
-      return {
-        ok: false,
-        errorCode: "daily_message_limit",
-        errorMessage: "Your friend is taking a break, try again tomorrow.",
-      };
-    }
-
     // The doc key is the client-supplied userMessageId. iOS attaches its
     // snapshot listener on this path BEFORE invoking the callable, so each
     // per-bubble update fires the listener in real time instead of all at
@@ -289,16 +311,32 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
     // a kickoff round-trip.
     const responseId = input.userMessageId;
     const responseRef = getFirestore().doc(`users/${uid}/chatResponses/${responseId}`);
-    await responseRef.set({
-      responseId,
-      userMessageId: input.userMessageId,
-      status: "generating",
-      bubbles: [],
-      userFactCandidates: [],
-      selfFactCandidates: [],
-      createdAt: FieldValue.serverTimestamp(),
-      expiresAt: Timestamp.fromMillis(Date.now() + RESPONSE_DOC_TTL_MS),
-    });
+    const claim = await claimResponseDoc(
+      responseRef,
+      input.userMessageId,
+      Date.now(),
+      RESPONSE_DOC_TTL_MS,
+      messagesToday >= DAILY_MESSAGE_CAP
+    );
+    if (claim.kind === "alreadyClaimed") {
+      logger.info("chat: already claimed", {uid, responseId});
+      return {ok: true, responseId, alreadyClaimed: true};
+    }
+    if (claim.kind === "capped") {
+      logger.warn("chat: daily message cap hit", {uid, messagesToday});
+      // No response doc — the client surfaces the error from the callable.
+      return {
+        ok: false,
+        errorCode: "daily_message_limit",
+        errorMessage: "Your friend is taking a break, try again tomorrow.",
+      };
+    }
+
+    updateIfExists(getFirestore().doc(`users/${uid}/lifeClock/main`), {
+      lastUserActivityAt: FieldValue.serverTimestamp(),
+      unansweredFiresInRow: 0,
+    })
+      .catch((err) => logger.warn("chat: lifeClock kickoff stamp failed", {uid, err: String(err)}));
 
     const systemPrompt = buildSystemPrompt(
       input.persona,
@@ -320,29 +358,20 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
     });
 
     // Multimodal-friendly shape. A history entry that carries image bytes
-    // (only the latest user turn ever does) goes up as a `content` array so
-    // gpt-5.4 can actually look at the photo. Everything else stays as
-    // a plain string for minimal payload. We type as the SDK's
-    // `EasyInputMessage` because it allows both `string` and array content
-    // and accepts the `assistant` role we use for replayed history items.
-    type Msg = OpenAI.Responses.EasyInputMessage;
+    // (only the unanswered tail does) goes up as a `content` array so
+    // the chat model can actually look at the photo. Everything else stays as
+    // a plain string; a long silence between two items adds a system gap
+    // marker. We type as the SDK's `EasyInputMessage` because it allows both
+    // `string` and array content and accepts the `assistant` role we use for
+    // replayed history items.
     const messages: Msg[] = [
       {role: "system", content: systemPrompt},
-      ...input.history.map((m): Msg => {
-        if (m.imageBase64 && m.imageMimeType) {
-          return {
-            role: m.role,
-            content: [
-              {type: "input_text", text: m.text || ""},
-              {
-                type: "input_image",
-                image_url: `data:${m.imageMimeType};base64,${m.imageBase64}`,
-                detail: "auto",
-              },
-            ],
-          };
-        }
-        return {role: m.role, content: m.text};
+      ...input.history.flatMap((m, i): Msg[] => {
+        const previous = input.history[i - 1];
+        const marker = previous?.sentAtISO && m.sentAtISO ?
+          gapMarker(previous.sentAtISO, m.sentAtISO, input.userTimezone) :
+          null;
+        return marker ? [{role: "system", content: marker}, historyMessage(m)] : [historyMessage(m)];
       }),
     ];
 
@@ -411,7 +440,10 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
 
     // Switch to delivery: the listener can render bubbles as they're
     // appended without misinterpreting an empty array as "still thinking".
-    await responseRef.update({status: "delivering"});
+    await responseRef.update({
+      status: "delivering",
+      updatedAt: FieldValue.serverTimestamp(),
+    });
 
     // Keep the local mirror so each Firestore write replaces `bubbles`
     // wholesale — `arrayUnion` of structurally-identical objects can dedup
@@ -442,7 +474,10 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
       // listener emits bubbles before honoring done).
       const isLastBubble = i === bubbles.length - 1;
       if (!isLastBubble) {
-        await responseRef.update({bubbles: deliveredBubbles});
+        await responseRef.update({
+          bubbles: deliveredBubbles,
+          updatedAt: FieldValue.serverTimestamp(),
+        });
       }
 
       // Send a push only when the user is *not* foreground. Foreground
@@ -476,6 +511,7 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
       bubbles: deliveredBubbles,
       userFactCandidates: parsed.userFactCandidates,
       selfFactCandidates: parsed.selfFactCandidates,
+      updatedAt: FieldValue.serverTimestamp(),
     };
     let photoIntentId: string | null = null;
     if (willGenerateImage && photoScene) {
@@ -562,6 +598,10 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
           unansweredFiresInRow: 0,
         }, {merge: true})
         .catch((err) => logger.warn("chat: lifeClock update failed", {uid, err: String(err)})),
+      // The stored snapshot only refreshes when the app backgrounds; without
+      // this, the next proactive ping is written blind to this whole exchange.
+      recordChatExchange(uid, input.history, deliveredBubbles.map((bubble) => bubble.text))
+        .catch((err) => logger.warn("chat: context history update failed", {uid, err: String(err)})),
     ]);
 
     logger.info("chat: complete", {
@@ -722,8 +762,12 @@ async function markResponseError(
   errorCode: string,
   errorMessage: string
 ): Promise<void> {
-  await responseRef
-    .set({status: "error", errorCode, errorMessage}, {merge: true})
+  await updateIfExists(responseRef, {
+    status: "error",
+    errorCode,
+    errorMessage,
+    updatedAt: FieldValue.serverTimestamp(),
+  })
     .catch((err) => {
       logger.warn("chat: failed to write error to response doc", {
         err: String(err),

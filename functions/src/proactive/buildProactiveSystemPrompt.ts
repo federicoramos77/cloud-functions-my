@@ -22,7 +22,8 @@ export function buildProactiveSystemPrompt(
   archetype: ProactiveArchetype,
   livedEvent: LivedEventSeed | null,
   memories: string[] = [],
-  personaSelfFacts: string[] = []
+  personaSelfFacts: string[] = [],
+  alreadySent: string[] = []
 ): string {
   const base = buildSystemPrompt(persona, memories, personaSelfFacts);
 
@@ -36,9 +37,32 @@ export function buildProactiveSystemPrompt(
     "- One question max. Don't pile up questions and demand a long reply.",
     "- Don't open with empty filler like \"hey\" alone. Lead with the actual thing.",
     "- Keep it short. The user did not ask for this; earn the room they give you.",
+    "- Only text if it adds something new: a different thought, a question you haven't asked, " +
+      "or a real update. Repeating a reaction or a compliment in new words adds nothing.",
+    `- If you have nothing new to say, output exactly ${SKIP_MARKER} and nothing else.`,
   ].join("\n");
 
-  return [base, "", framing, "", archetypeDirective(archetype, livedEvent)].join("\n");
+  return [
+    base,
+    "",
+    framing,
+    ...alreadySentLines(alreadySent),
+    "",
+    archetypeDirective(archetype, livedEvent),
+  ].join("\n");
+}
+
+export const SKIP_MARKER = "[skip]";
+
+function alreadySentLines(alreadySent: string[]): string[] {
+  if (alreadySent.length === 0) return [];
+  return [
+    "",
+    "They haven't replied since you sent these, in this order:",
+    ...alreadySent.map((message) => `- ${message}`),
+    "Don't restate, rephrase, or react again to anything above. Don't pick a thread you already " +
+      `answered unless you bring something genuinely new. Otherwise output ${SKIP_MARKER}.`,
+  ];
 }
 
 function archetypeDirective(

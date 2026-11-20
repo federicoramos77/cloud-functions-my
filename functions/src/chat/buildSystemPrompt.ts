@@ -79,6 +79,14 @@ export interface PersonaContextBlock {
    * coarse minute bucket when absent.
    */
   lastMessageISO?: string;
+  /**
+   * ISO 8601 of the first unanswered user message in this turn. The "last
+   * time you texted" gap is measured to it rather than to `nowISO`, because
+   * a turn can be submitted hours after the messages were written.
+   */
+  turnStartISO?: string;
+  /** Pre-rendered line for a stranded/late unanswered tail; see `tailTimingLine`. */
+  tailTimingLine?: string;
 }
 
 function buildContextBlock(c: PersonaContextBlock): string {
@@ -110,16 +118,16 @@ function buildContextBlock(c: PersonaContextBlock): string {
   if (c.minutesSinceLastMessage === undefined) {
     lines.push("- This is your first conversation.");
   } else if (c.lastMessageISO) {
-    const gap = describeGap(c.lastMessageISO, c.nowISO, c.userTimezone);
+    const gap = describeGap(c.lastMessageISO, c.turnStartISO ?? c.nowISO, c.userTimezone);
     if (gap !== null) {
       const directive = gap.isSessionBoundary ?
-        // Encodes the human reflex after a sleep / multi-hour break: react
-        // to whatever the user just sent first, on its own terms. Don't
+        // Encodes the human reflex after a sleep / multi-hour break before
+        // their turn began: react to what they sent, on its own terms. Don't
         // glue this new message onto the previous topic as if no time
         // passed. A brief acknowledgement of the gap ("morning") is
         // optional, never forced.
-        "Treat this as a new moment in their day. React to what they just " +
-        "sent on its own terms, not as a continuation of what you were " +
+        "Treat this as a new moment in their day. React to what they sent " +
+        "on its own terms, not as a continuation of what you were " +
         "discussing before. Don't reach back into the previous topic " +
         "unless they bring it up first. A brief acknowledgement of the " +
         "gap is fine but not required." :
@@ -135,6 +143,8 @@ function buildContextBlock(c: PersonaContextBlock): string {
       lines.push(`- Last time you texted: ${bucket}. Pick up naturally.`);
     }
   }
+
+  if (c.tailTimingLine) lines.push(c.tailTimingLine);
 
   return lines.join("\n");
 }
@@ -262,6 +272,8 @@ export function buildSystemPrompt(
     "- When stressed, urgent, excited, or angry, it's okay to use ALL CAPS (sparingly), " +
       "repeated punctuation (\"!!!\", \"???\"), or fragments. But don't shout in calm conversations.",
     "- Don't number bubbles or say things like \"first... second...\". Just write them.",
+    "- Each bubble adds something new. Never send the same reaction or compliment twice in different words, " +
+      "and never repeat something you already said earlier in the conversation.",
     "",
     "Photos:",
     "- You can send the user a real photo of yourself, taken from your " +

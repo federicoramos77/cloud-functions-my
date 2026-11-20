@@ -30,6 +30,7 @@ export interface FireProbInput {
   textingFrequency: string;
   localHour: number;
   minsSinceLastFire: number;
+  minsSinceUserActivity: number;
   unansweredFiresInRow: number;
   mood: ProactiveMood;
 }
@@ -37,9 +38,12 @@ export interface FireProbInput {
 export function fireProbability(input: FireProbInput): number {
   const base = BASE_RATE_PER_TICK[input.textingFrequency] ??
     BASE_RATE_PER_TICK.medium;
+  // A live chat just ended the same way a ping would have: the persona
+  // already had its say, so texting again right away reads as a burst.
+  const minsSinceLastSaid = Math.min(input.minsSinceLastFire, input.minsSinceUserActivity);
   return base *
     todCurve(input.localHour) *
-    cooldown(input.minsSinceLastFire) *
+    cooldown(minsSinceLastSaid) *
     restraint(input.unansweredFiresInRow) *
     (MOOD_MULTIPLIER[input.mood] ?? 1.0);
 }
@@ -76,6 +80,12 @@ export function restraint(unansweredInRow: number): number {
 // Phase 1: only follow-up & spontaneous (the other two depend on a
 // non-empty lived-events ring). Phase 4 brings the full distribution:
 // lived-experience 50%, follow-up 25%, spontaneous 15%, photo-moment 10%.
-export function pickArchetype(rng: () => number = Math.random): ProactiveArchetype {
+// A second follow-up while the first is unanswered chases the same thread
+// and reads as nagging, so later pings switch to something unrelated.
+export function pickArchetype(
+  unansweredFiresInRow: number,
+  rng: () => number = Math.random
+): ProactiveArchetype {
+  if (unansweredFiresInRow > 0) return "spontaneous";
   return rng() < 0.6 ? "follow-up" : "spontaneous";
 }

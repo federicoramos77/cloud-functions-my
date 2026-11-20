@@ -19,9 +19,14 @@ import {readFcmToken} from "../push/fcmTokenManagement.js";
 import {sendProactivePush} from "../push/sendProactivePush.js";
 import {
   generateProactiveBubbles,
+  getOpenAI,
   OPENAI_API_KEY,
   ProactiveGenerationError,
+  toProactiveBubbles,
 } from "./generateProactiveBubbles.js";
+import {composeProactiveMessage, ProactiveDecision} from "./composeProactiveMessage.js";
+import {makeNoveltyJudge} from "./judgeNovelty.js";
+import {recordProactiveSent} from "./contextHistory.js";
 import {defineSecret} from "firebase-functions/params";
 import OpenAI from "openai";
 import {makeReplicateClient} from "../persona/personaImageGen.js";
@@ -40,6 +45,7 @@ import {
   OutfitBucket,
 } from "../chat/usage.js";
 import {saveOutfitAnchor} from "../persona/personaReference.js";
+import {hasActiveChatResponse} from "./activeChat.js";
 
 const REPLICATE_API_TOKEN = defineSecret("REPLICATE_API_TOKEN");
 
@@ -80,6 +86,8 @@ export const tickProactiveLifeClock = onSchedule(
     let noFire = 0;
     let noContext = 0;
     let noToken = 0;
+    let chatInFlight = 0;
+    let skipped = 0;
     let generationFailed = 0;
     let delivered = 0;
     let pushFailed = 0;
@@ -95,6 +103,8 @@ export const tickProactiveLifeClock = onSchedule(
           case "noFire": noFire++; break;
           case "noContext": noContext++; break;
           case "noToken": noToken++; break;
+          case "chatInFlight": chatInFlight++; break;
+          case "skipped": skipped++; break;
           case "generationFailed": generationFailed++; break;
           case "delivered": delivered++; break;
           case "pushFailed": pushFailed++; break;
@@ -111,6 +121,8 @@ export const tickProactiveLifeClock = onSchedule(
     // noFire = probability gate rejected.
     // noContext / noToken / generationFailed = gate passed but couldn't
     //   reach the user this cycle; slid forward without firing.
+    // chatInFlight = a chat reply is still generating/delivering; slid forward.
+    // skipped = the persona had nothing new to add; slid forward silently.
     // delivered + pushFailed = response doc was written; iOS will
     //   render it on the listener tick, regardless of push outcome.
     logger.info("tickProactiveLifeClock: done", {
@@ -119,6 +131,8 @@ export const tickProactiveLifeClock = onSchedule(
       noFire,
       noContext,
       noToken,
+      chatInFlight,
+      skipped,
       generationFailed,
       delivered,
       pushFailed,
@@ -131,6 +145,8 @@ interface TickResult {
     | "noFire"
     | "noContext"
     | "noToken"
+    | "chatInFlight"
+    | "skipped"
     | "generationFailed"
     | "delivered"
     | "pushFailed";
@@ -152,17 +168,18 @@ async function evaluateLifeClockDoc(
   });
 
   const localHour = currentLocalHour(nowMs, userTimeZone);
-  const minsSinceLastFire = lc.lastFireAt ?
-    (nowMs - lc.lastFireAt.toMillis()) / 60_000 :
-    Number.POSITIVE_INFINITY;
+  const minsSince = (at: Timestamp | null | undefined) =>
+    at ? (nowMs - at.toMillis()) / 60_000 : Number.POSITIVE_INFINITY;
+  const unanswered = lc.unansweredFiresInRow ?? 0;
   const textingFrequency = lc.textingFrequency ?? "medium";
   const mood = (lc.mood as ProactiveMood | undefined) ?? "neutral";
 
   const p = fireProbability({
     textingFrequency,
     localHour,
-    minsSinceLastFire,
-    unansweredFiresInRow: lc.unansweredFiresInRow ?? 0,
+    minsSinceLastFire: minsSince(lc.lastFireAt),
+    minsSinceUserActivity: minsSince(lc.lastUserActivityAt),
+    unansweredFiresInRow: unanswered,
     mood,
   });
 
@@ -195,13 +212,17 @@ async function evaluateLifeClockDoc(
     return {outcome: "noToken"};
   }
 
-  const archetype = pickArchetype();
+  if (await hasActiveChatResponse(uid, nowMs)) {
+    await slideForward();
+    return {outcome: "chatInFlight"};
+  }
+
+  const archetype = pickArchetype(unanswered);
   const pingId = randomUUID();
 
-  let bubbles;
-  let imageHint;
+  let decision: ProactiveDecision;
   try {
-    const result = await generateProactiveBubbles({
+    const draft = await generateProactiveBubbles({
       persona: context.persona,
       archetype,
       // Phase 1 always passes null; Phase 4 will pre-select a livedEvent
@@ -212,8 +233,7 @@ async function evaluateLifeClockDoc(
       personaSelfFacts: context.personaSelfFacts,
       uid,
     });
-    bubbles = result.bubbles;
-    imageHint = result.imageHint;
+    decision = await composeProactiveMessage(context.history, draft, makeNoveltyJudge(getOpenAI(), uid));
   } catch (err) {
     const errMessage = err instanceof ProactiveGenerationError ?
       err.message :
@@ -224,6 +244,16 @@ async function evaluateLifeClockDoc(
     await slideForward();
     return {outcome: "generationFailed"};
   }
+
+  if (decision.kind === "skip") {
+    logger.info("tickProactiveLifeClock: nothing new to say", {
+      uid, pingId, archetype, reason: decision.reason,
+    });
+    await slideForward();
+    return {outcome: "skipped"};
+  }
+  const {bubbleTexts, imageHint} = decision;
+  const bubbles = toProactiveBubbles(bubbleTexts);
 
   // Persist the response doc BEFORE pushing. If APNs fails, iOS still
   // picks it up on the next listener tick — the user never loses a
@@ -248,16 +278,22 @@ async function evaluateLifeClockDoc(
     nextTickAt: Timestamp.fromMillis(nextTickAfterFire(nowMs, userTimeZone)),
     lastTickAt: Timestamp.fromMillis(nowMs),
     lastFireAt: Timestamp.fromMillis(nowMs),
-    unansweredFiresInRow: (lc.unansweredFiresInRow ?? 0) + 1,
+    unansweredFiresInRow: unanswered + 1,
   });
 
-  const pushOk = await sendProactivePush({
-    uid,
-    token: fcmToken,
-    personaName: context.persona.displayName,
-    pingId,
-    firstBubbleText: bubbles[0]?.text ?? "",
-  });
+  const [pushOk] = await Promise.all([
+    sendProactivePush({
+      uid,
+      token: fcmToken,
+      personaName: context.persona.displayName,
+      pingId,
+      firstBubbleText: bubbles[0]?.text ?? "",
+    }),
+    recordProactiveSent(uid, bubbleTexts)
+      .catch((err) => logger.warn("tickProactiveLifeClock: context history update failed", {
+        uid, pingId, err: String(err),
+      })),
+  ]);
 
   logger.info("tickProactiveLifeClock: fired", {
     uid, pingId, archetype, p, localHour, pushOk,

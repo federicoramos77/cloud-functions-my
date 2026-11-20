@@ -101,3 +101,41 @@ test("falls back to legacy bucket when lastMessageISO is absent", () => {
   });
   assert.match(out, /3 days ago. Pick up naturally/);
 });
+
+test("tells the persona every bubble must add something, never the same praise reworded", () => {
+  const prompt = buildSystemPrompt(persona, [], [], 4, sameTzContext);
+  assert.match(prompt, /Each bubble adds something new/);
+  assert.match(prompt, /same reaction or compliment/);
+});
+
+test("gap is measured to the turn's first message, not now", () => {
+  const out = buildSystemPrompt(persona, [], [], 4, {
+    personaTimezone: "Europe/Madrid",
+    userTimezone: "Europe/Madrid",
+    nowISO: "2026-11-14T07:43:00Z",
+    minutesSinceLastMessage: 600,
+    lastMessageISO: "2026-11-13T21:00:00Z",
+    turnStartISO: "2026-11-13T21:40:00Z",
+  });
+  assert.doesNotMatch(out, /Last time you texted/);
+});
+
+test("session boundary before the turn start keeps the directive without 'just sent'", () => {
+  const out = buildSystemPrompt(persona, [], [], 4, {
+    personaTimezone: "Europe/Madrid",
+    userTimezone: "Europe/Madrid",
+    nowISO: "2026-11-14T10:00:00Z",
+    minutesSinceLastMessage: 3000,
+    lastMessageISO: "2026-11-12T10:00:00Z",
+    turnStartISO: "2026-11-14T09:50:00Z",
+  });
+  const gapLine = out.split("\n").find((l) => l.includes("Last time you texted")) ?? "";
+  assert.match(gapLine, /Last time you texted/);
+  assert.doesNotMatch(gapLine, /just sent/);
+});
+
+test("tail timing line is rendered verbatim in the Right now block", () => {
+  const line = "- They sent you 2 unanswered messages between 22:40 and 22:43 their time (10 hours ago). Reply knowing that time has passed.";
+  const out = buildSystemPrompt(persona, [], [], 4, {...sameTzContext, tailTimingLine: line});
+  assert.ok(out.includes(line));
+});
