@@ -45,6 +45,7 @@ import {
   OutfitBucket,
 } from "../chat/usage.js";
 import {saveOutfitAnchor} from "../persona/personaReference.js";
+import {hasActiveChatResponse} from "./activeChat.js";
 
 const REPLICATE_API_TOKEN = defineSecret("REPLICATE_API_TOKEN");
 
@@ -85,6 +86,7 @@ export const tickProactiveLifeClock = onSchedule(
     let noFire = 0;
     let noContext = 0;
     let noToken = 0;
+    let chatInFlight = 0;
     let skipped = 0;
     let generationFailed = 0;
     let delivered = 0;
@@ -101,6 +103,7 @@ export const tickProactiveLifeClock = onSchedule(
           case "noFire": noFire++; break;
           case "noContext": noContext++; break;
           case "noToken": noToken++; break;
+          case "chatInFlight": chatInFlight++; break;
           case "skipped": skipped++; break;
           case "generationFailed": generationFailed++; break;
           case "delivered": delivered++; break;
@@ -118,6 +121,7 @@ export const tickProactiveLifeClock = onSchedule(
     // noFire = probability gate rejected.
     // noContext / noToken / generationFailed = gate passed but couldn't
     //   reach the user this cycle; slid forward without firing.
+    // chatInFlight = a chat reply is still generating/delivering; slid forward.
     // skipped = the persona had nothing new to add; slid forward silently.
     // delivered + pushFailed = response doc was written; iOS will
     //   render it on the listener tick, regardless of push outcome.
@@ -127,6 +131,7 @@ export const tickProactiveLifeClock = onSchedule(
       noFire,
       noContext,
       noToken,
+      chatInFlight,
       skipped,
       generationFailed,
       delivered,
@@ -140,6 +145,7 @@ interface TickResult {
     | "noFire"
     | "noContext"
     | "noToken"
+    | "chatInFlight"
     | "skipped"
     | "generationFailed"
     | "delivered"
@@ -204,6 +210,11 @@ async function evaluateLifeClockDoc(
   if (!fcmToken) {
     await slideForward();
     return {outcome: "noToken"};
+  }
+
+  if (await hasActiveChatResponse(uid, nowMs)) {
+    await slideForward();
+    return {outcome: "chatInFlight"};
   }
 
   const archetype = pickArchetype(unanswered);

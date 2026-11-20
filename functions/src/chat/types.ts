@@ -66,6 +66,8 @@ export interface ChatHistoryItem extends HistoryTurn {
   // are forwarded to the model in-flight only and never persisted server-side.
   imageBase64?: string;
   imageMimeType?: string;
+  /** ISO 8601 with offset: when the message was written on-device. */
+  sentAtISO?: string;
 }
 
 /**
@@ -119,6 +121,9 @@ export interface ChatResponse {
   responseId?: string;
   errorCode?: string;
   errorMessage?: string;
+  /** True when this call attached to a turn another invocation already
+   *  claimed; no new generation was started. */
+  alreadyClaimed?: boolean;
 }
 
 /**
