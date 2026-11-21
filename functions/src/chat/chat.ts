@@ -46,9 +46,9 @@ import {attachChatPhoto} from "./chatPhotoAttach.js";
 import {recordChatExchange} from "../proactive/contextHistory.js";
 import {claimResponseDoc} from "./claimResponse.js";
 import {updateIfExists} from "./updateIfExists.js";
+import {CHAT_MODEL, CHAT_REASONING} from "./chatModel.js";
 const OPENAI_API_KEY = defineSecret("OPENAI_API_KEY");
 const REPLICATE_API_TOKEN = defineSecret("REPLICATE_API_TOKEN");
-const OPENAI_MODEL = "gpt-6.1-sol";
 // Cap on inbound persona self-facts. Client also caps locally; server cap
 // is a defensive belt-and-suspenders.
 const MAX_PERSONA_SELF_FACTS = 100;
@@ -386,11 +386,11 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
 
     try {
       const result = await getOpenAI().responses.create({
-        model: OPENAI_MODEL,
+        model: CHAT_MODEL,
         input: messages,
         stream: false,
         user: uid,
-        reasoning: {effort: "low"},
+        reasoning: CHAT_REASONING,
         text: {
           format: {
             type: "json_schema",
