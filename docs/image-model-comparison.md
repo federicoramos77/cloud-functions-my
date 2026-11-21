@@ -165,3 +165,6 @@ move to 2.6 Flare at their existing quality (selfie low, POV medium).
 One persona and one scene per step, so this is a visual check, not a
 benchmark. Flare's E005 sensitive-content error was not exercised; the
 sanitize-and-retry path assumes it matches `gpt-image-2`.
+
+Update 2026-11-21: POV photos also render at low, so every Flare photo now uses
+`CHAT_PHOTO_QUALITY` (`low`). POV at low was not compared separately.

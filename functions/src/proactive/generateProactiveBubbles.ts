@@ -9,9 +9,9 @@ import {
   ProactiveImageHint,
 } from "./types.js";
 import {HistoryTurn, PersonaContext} from "../chat/types.js";
+import {CHAT_MODEL, CHAT_REASONING} from "../chat/chatModel.js";
 
 export const OPENAI_API_KEY = defineSecret("OPENAI_API_KEY");
-const OPENAI_MODEL = "gpt-5.4-mini";
 
 let openAIClient: OpenAI | undefined;
 export function getOpenAI(): OpenAI {
@@ -93,10 +93,11 @@ export async function generateProactiveBubbles(
   let fullText = "";
   try {
     const stream = await getOpenAI().responses.create({
-      model: OPENAI_MODEL,
+      model: CHAT_MODEL,
       input: messages,
       stream: true,
       user: args.uid,
+      reasoning: CHAT_REASONING,
     });
     for await (const event of stream) {
       switch (event.type) {
