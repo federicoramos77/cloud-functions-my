@@ -6,7 +6,7 @@ import {
   runReplicateImage,
   SensitiveContentError,
 } from "../persona/personaImageGen.js";
-import {CHAT_PHOTO_MODEL} from "../persona/imageModel.js";
+import {CHAT_PHOTO_MODEL, CHAT_PHOTO_QUALITY} from "../persona/imageModel.js";
 import {downloadPersonaReferenceAsDataURI} from "../persona/personaReference.js";
 import {sanitizeChatScene} from "../persona/personaPromptSanitizer.js";
 import {buildChatPhotoPrompt} from "../chat/photoPrompt.js";
@@ -82,7 +82,7 @@ export async function generateProactivePhoto(
   const baseOpts = {
     model: CHAT_PHOTO_MODEL,
     aspectRatio: "2:3" as const,
-    quality: "low" as const,
+    quality: CHAT_PHOTO_QUALITY,
     inputImages,
     uid,
   };

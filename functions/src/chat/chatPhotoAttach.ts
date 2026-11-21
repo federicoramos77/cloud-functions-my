@@ -8,7 +8,7 @@ import {
   runReplicateImage,
   SensitiveContentError,
 } from "../persona/personaImageGen.js";
-import {CHAT_PHOTO_MODEL} from "../persona/imageModel.js";
+import {CHAT_PHOTO_MODEL, CHAT_PHOTO_QUALITY} from "../persona/imageModel.js";
 import {
   downloadPersonaReferenceAsDataURI,
   saveOutfitAnchor,
@@ -187,7 +187,6 @@ async function renderBytes(args: {
       uid, openai, replicate, scene,
       build: (s) => buildChatPhotoScenePrompt(persona, s),
       inputImages: undefined,
-      quality: "medium",
     });
     return {rawBytes, newAnchorBucket: null, newAnchorEntry: null};
   }
@@ -218,7 +217,6 @@ async function renderBytes(args: {
     uid, openai, replicate, scene,
     build: (s) => buildChatPhotoPrompt(persona, s, resolved.outfit, hasAnchor),
     inputImages,
-    quality: "low",
   });
 
   return {
@@ -235,13 +233,12 @@ async function runWithSanitizeRetry(args: {
   scene: string;
   build: (scene: string) => string;
   inputImages: string[] | undefined;
-  quality: "low" | "medium";
 }): Promise<Buffer> {
-  const {uid, openai, replicate, scene, build, inputImages, quality} = args;
+  const {uid, openai, replicate, scene, build, inputImages} = args;
   const baseOpts = {
     model: CHAT_PHOTO_MODEL,
     aspectRatio: "2:3" as const,
-    quality,
+    quality: CHAT_PHOTO_QUALITY,
     inputImages,
     uid,
   };

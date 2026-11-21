@@ -19,7 +19,10 @@ Images are generated on Replicate. The models are set in
 | Constant | Model | Used for |
 | --- | --- | --- |
 | `PERSONA_IMAGE_MODEL` | `openai/gpt-image-2` | Reference sheet, headshot, full body |
-| `CHAT_PHOTO_MODEL` | `openai/gpt-image-2.6-flare` | Chat photos (selfie low, POV medium), proactive photos |
+| `CHAT_PHOTO_MODEL` | `openai/gpt-image-2.6-flare` | Chat photos (selfie and POV) and proactive photos, always at `CHAT_PHOTO_QUALITY` (`low`) |
+
+Chat replies and proactive pings use `CHAT_MODEL` (`gpt-6.2-sol`, low reasoning
+effort) from `functions/src/chat/chatModel.ts`.
 
 ### Comparison log
 
