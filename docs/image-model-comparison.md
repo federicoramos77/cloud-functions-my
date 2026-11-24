@@ -5,7 +5,7 @@ Production uses two models, set in `functions/src/persona/imageModel.ts`:
 | Constant | Model | Used for |
 | --- | --- | --- |
 | `PERSONA_IMAGE_MODEL` | `openai/gpt-image-2` | Reference sheet, headshot, full body (onboarding, regenerate, presets) |
-| `CHAT_PHOTO_MODEL` | `openai/gpt-image-2.6-flare` | Chat photos (selfie and POV) and proactive photos |
+| `CHAT_PHOTO_MODEL` | `openai/gpt-image-2.5-flare` | Chat photos (selfie and POV) and proactive photos |
 
 `compareImageModels` compares `PERSONA_IMAGE_MODEL`, end to end, against a
 supplied Replicate model ID. Its baseline chat step therefore uses
@@ -168,3 +168,8 @@ sanitize-and-retry path assumes it matches `gpt-image-2`.
 
 Update 2026-11-21: POV photos also render at low, so every Flare photo now uses
 `CHAT_PHOTO_QUALITY` (`low`). POV at low was not compared separately.
+
+Update 2026-11-24: chat and proactive photos moved back to 2.5 Flare (low, 2:3)
+to cut cost; 2.6 Flare low was about $0.05 per image. 2.5 Flare takes the same
+inputs except 2.6's `complexity`, which we never sent. The production pairing
+(`gpt-image-2` sheet + 2.5 Flare low) was not re-compared visually.
