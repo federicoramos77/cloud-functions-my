@@ -56,7 +56,9 @@ export function buildChatPhotoPrompt(
     "",
     referenceRolesBlock,
     "",
-    "Pick ONE framing that fits the scene best:",
+    "Use the camera position, subject, action and distance specified in the scene. " +
+      "Compose a new shot even when the earlier outfit photo is attached. " +
+      "If the scene leaves framing open, pick one of these:",
     "- selfie: front camera, face and upper body close to the lens, mild " +
       "wide-angle distortion, the arm holding the phone may peek into frame.",
     "- mirror selfie: subject visible in a mirror with the phone held in " +
