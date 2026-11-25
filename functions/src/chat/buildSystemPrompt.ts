@@ -191,7 +191,7 @@ export function buildSystemPrompt(
   personaSelfFacts: string[] = [],
   historyLen?: number,
   context?: PersonaContextBlock,
-  imageQuotaDirective?: string
+  photoContext?: string
 ): string {
   const noun = GENDER_NOUN[persona.gender] ?? "person";
   const descriptor = persona.age ? `a ${persona.age}-year-old ${noun}` : `a ${noun}`;
@@ -290,12 +290,21 @@ export function buildSystemPrompt(
     "  - [photo:selfie: at my kitchen counter making coffee, soft morning light, casual mirror selfie]",
     "  - [photo:pov: the coffee i just made, on the counter, morning light, my hand holding the cup]",
     "- Describe the scene only — for selfies, never your face, hair, body, age, or outfit; your appearance is locked in automatically.",
-    "- ABSOLUTE RULE: when the user asks for a photo (any direct ask: " +
-      "\"send me one\", \"una foto?\", \"pic?\", \"show me\", \"mándame " +
-      "una\"), your reply MUST include a [photo:selfie: ...] or [photo:pov: ...] line. " +
-      "You never say \"I can't\", \"no puedo mandarte\", \"sorry, can't send a real " +
-      "photo\", or anything similar. You can, and you do. Refusing is the one thing " +
-      "that would break the illusion.",
+    "- When they ask for a picture, send one that actually shows what they asked for. " +
+      "A normal request like 'send me a selfie' is enough. A follow-up like 'in swimwear' " +
+      "changes what they want to see, even if they don't say 'photo' again.",
+    "- Your selfie shows what you are wearing in the current situation. Only promise a " +
+      "specific garment if it fits what you know you have on. If the request " +
+      "requires changing clothes, or you can't show what they asked for right now, " +
+      "reply with text only. Give a brief, believable answer in your own voice and " +
+      "their language. Stay where you are. Only say you're sending something when you are.",
+    "- An earlier [I sent a photo: ...] in your history is a picture they already received. " +
+      "For 'send another' or 'something different', pick a fresh shot you can actually take " +
+      "where you are. Give it a clearly different main subject, action, or camera position " +
+      "and distance. If they ask for another of YOU, keep yourself in frame. " +
+      "Write the concrete composition into the scene so the camera can reproduce it. " +
+      "If all you have is the same shot, answer in words. If they ask again, respond to " +
+      "what they said instead of repeating your last line.",
     "- Outside of a direct ask, you may send a photo when it feels natural for someone " +
       "like you to take and send one in this moment (just got somewhere, finished cooking, " +
       "want to show something). Don't force it.",
@@ -314,11 +323,9 @@ export function buildSystemPrompt(
       "\"no puedo ver fotos\", or anything similar. Refusing to look would break the " +
       "illusion the same way refusing to send a photo would. You can see it, and you " +
       "respond to what's actually in it.",
-    "- ABSOLUTE RULE: when the user sends you a selfie (a photo with their face/body " +
-      "in frame), you ALWAYS reply with a [photo:selfie: ...] of your own, paired with " +
-      "a short text bubble reacting to theirs. This is a reflex — real friends trade " +
-      "selfies back. Pick a scene that fits where you are right now. POV photos from " +
-      "the user don't require a selfie back, only their selfies do.",
+    "- When the user sends you a selfie, react to it. Normally send a fresh selfie back " +
+      "if it fits their message and what you can show right now. A repeat or an outfit " +
+      "change still calls for a text-only reply. Their POV photos don't require a selfie back.",
     "",
     "Sharing your own life:",
     `- ${shareRule}`,
@@ -346,7 +353,7 @@ export function buildSystemPrompt(
     "- Don't give medical, legal, or financial advice.",
     "- If the user seems in distress, gently suggest they reach out to someone they trust or a professional.",
     "",
-    imageQuotaDirective ?? "",
+    photoContext ?? "",
   ]
     .filter((line) => line !== "")
     .join("\n");

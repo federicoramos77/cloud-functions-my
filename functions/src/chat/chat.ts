@@ -9,6 +9,7 @@ import {gapMarker, tailTimingLine, turnStartISO} from "./historyTiming.js";
 import {
   ChatBubble,
   ChatHistoryItem,
+  ChatPhotoIntent,
   ChatRequest,
   ChatResponse,
   ChatResponseDocBubble,
@@ -33,6 +34,7 @@ import {
 } from "../persona/types.js";
 import {resolvePersonaTimezone} from "../persona/resolveTimezone.js";
 import {extractPhotoIntent, PhotoFraming} from "./photoPrompt.js";
+import {describeCachedOutfits, isDistinctPhotoPlan, recentPhotoScenes} from "./chatPhotoContext.js";
 import {
   DAILY_IMAGE_CAP,
   DAILY_MESSAGE_CAP,
@@ -299,6 +301,7 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
     const usageData = (usageSnap.data() ?? {}) as {
       dailyMessages?: Record<string, number>;
       dailyImages?: Record<string, number>;
+      outfitAnchors?: OutfitAnchorMap;
     };
     const today = isoToday();
     const messagesToday = usageData.dailyMessages?.[today] ?? 0;
@@ -344,7 +347,10 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
       input.personaSelfFacts,
       input.history.length,
       contextBlock,
-      imageQuotaDirective(imagesToday, DAILY_IMAGE_CAP)
+      [
+        imageQuotaDirective(imagesToday, DAILY_IMAGE_CAP),
+        describeCachedOutfits(usageData.outfitAnchors, Date.now()),
+      ].filter(Boolean).join("\n")
     );
 
     logger.info("chat: starting", {
@@ -357,52 +363,13 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
       personaSelfFactsLen: input.personaSelfFacts?.length ?? 0,
     });
 
-    // Multimodal-friendly shape. A history entry that carries image bytes
-    // (only the unanswered tail does) goes up as a `content` array so
-    // the chat model can actually look at the photo. Everything else stays as
-    // a plain string; a long silence between two items adds a system gap
-    // marker. We type as the SDK's `EasyInputMessage` because it allows both
-    // `string` and array content and accepts the `assistant` role we use for
-    // replayed history items.
-    const messages: Msg[] = [
-      {role: "system", content: systemPrompt},
-      ...input.history.flatMap((m, i): Msg[] => {
-        const previous = input.history[i - 1];
-        const marker = previous?.sentAtISO && m.sentAtISO ?
-          gapMarker(previous.sentAtISO, m.sentAtISO, input.userTimezone) :
-          null;
-        return marker ? [{role: "system", content: marker}, historyMessage(m)] : [historyMessage(m)];
-      }),
-    ];
-
-    // Append a hidden instruction telling the model exactly what shape the
-    // structured output must take. Bubbles + photo intent + both fact
-    // arrays in one call replaces the old pattern of a second extractor
-    // round-trip.
-    messages.push({role: "system", content: STRUCTURED_OUTPUT_DIRECTIVE});
-
-    let parsed: StructuredChatOutput | null = null;
-    let openAIResponseId = "";
-
+    let parsed: StructuredChatOutput | null;
+    let openAIResponseId: string;
     try {
-      const result = await getOpenAI().responses.create({
-        model: CHAT_MODEL,
-        input: messages,
-        stream: false,
-        user: uid,
-        reasoning: CHAT_REASONING,
-        text: {
-          format: {
-            type: "json_schema",
-            name: "chat_turn",
-            schema: CHAT_TURN_SCHEMA,
-            strict: true,
-          },
-        },
-      });
-      openAIResponseId = result.id;
-      const raw = result.output_text ?? "";
-      parsed = parseStructuredOutput(raw, uid);
+      const photosAvailable = !!personaDoc && imagesToday < DAILY_IMAGE_CAP;
+      const turn = await generateChatReply(getOpenAI(), uid, systemPrompt, input.history, input.userTimezone, photosAvailable);
+      parsed = turn.reply;
+      openAIResponseId = turn.id;
     } catch (err) {
       logger.error("chat: OpenAI call failed", err);
       await markResponseError(
@@ -422,14 +389,26 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
       return {ok: true, responseId};
     }
 
+    let photo: {intent: ChatPhotoIntent; outcome: "attached" | "failed"} | undefined;
+    if (parsed.photoScene && personaDoc) {
+      const intent = {id: randomUUID(), scene: parsed.photoScene, framing: parsed.framing};
+      const outcome = await attachChatPhoto({
+        uid, responseRef, usageRef, usageData, personaDoc, persona: input.persona, intent,
+        openai: getOpenAI(), replicate: makeReplicateClient(REPLICATE_API_TOKEN.value()),
+      });
+      if (outcome === "repeated") {
+        parsed = textOnlyPhotoReply(parsed);
+      } else {
+        photo = {intent, outcome};
+      }
+    }
+
     const bubbles: ChatBubble[] = parsed.bubbles
       .map((text) => sanitizeForChat(text))
       .filter((text) => text.length > 0)
       .map((text) => ({id: randomUUID(), text}));
 
-    const {scene: photoScene, framing} = sanitizePhotoScene(parsed.photoScene);
-
-    if (bubbles.length === 0 && !photoScene) {
+    if (bubbles.length === 0 && !photo) {
       await markResponseError(
         responseRef,
         "empty_reply",
@@ -496,16 +475,8 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
       }
     }
 
-    // Daily image cap is enforced in the system prompt directive, but a
-    // model that ignores it would otherwise burn a generation we can't ship.
-    // Backstop here: drop the photoIntent silently if we're over the cap.
-    const willGenerateImage = !!photoScene && imagesToday < DAILY_IMAGE_CAP;
-
-    // Final write — bubbles + facts + optional photo intent + done. The
-    // client observes `done`, persists bubbles to SwiftData. When
-    // photoIntent is set, the doc carries `image: null` so the iOS
-    // listener knows to keep waiting for the follow-up `.update()` that
-    // writes `image: {...}` (or `imageFailed: true`).
+    // An approved image is already on the document. The terminal write
+    // releases its intent and caption together to existing listeners.
     const finalUpdate: Record<string, unknown> = {
       status: "done",
       bubbles: deliveredBubbles,
@@ -513,15 +484,9 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
       selfFactCandidates: parsed.selfFactCandidates,
       updatedAt: FieldValue.serverTimestamp(),
     };
-    let photoIntentId: string | null = null;
-    if (willGenerateImage && photoScene) {
-      photoIntentId = randomUUID();
-      finalUpdate.photoIntent = {
-        id: photoIntentId,
-        scene: photoScene,
-        framing,
-      };
-      finalUpdate.image = null;
+    if (photo) {
+      finalUpdate.photoIntent = photo.intent;
+      if (photo.outcome === "failed") finalUpdate.imageFailed = true;
     }
     await responseRef.update(finalUpdate);
 
@@ -529,43 +494,16 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
     // arrive silently when the user is backgrounded — no push, just the photo
     // showing up the next time they open the app. Send a dedicated push so
     // the image gets the same notification treatment as a text bubble.
-    if (photoIntentId && fcmToken) {
+    if (photo?.outcome === "attached" && fcmToken) {
       const presenceFresh = await isPresenceForeground(uid);
       if (!presenceFresh) {
         await sendChatBubblePush(uid, fcmToken, {
           responseId,
-          bubbleId: photoIntentId,
+          bubbleId: photo.intent.id,
           title: personaName,
-          text: framing === "pov" ? "📷 Photo" : "📷 Selfie",
+          text: photo.intent.framing === "pov" ? "📷 Photo" : "📷 Selfie",
         });
       }
-    }
-
-    // Photo generation runs server-side, inline. Bytes are written to
-    // `chatResponses/{responseId}.image` so iOS picks them up via the
-    // existing snapshot listener even when the app is backgrounded — the
-    // legacy HTTPS-callable path lost the bytes if the client connection
-    // dropped mid-call. Awaited so the function instance lives until the
-    // write commits; Cloud Functions v2 doesn't guarantee execution after
-    // the response is sent, so fire-and-forget would be unsafe here.
-    if (willGenerateImage && photoIntentId && photoScene && personaDoc) {
-      const replicate = makeReplicateClient(REPLICATE_API_TOKEN.value());
-      const usageImagePayload = (usageSnap.data() ?? {}) as {
-        outfitAnchors?: OutfitAnchorMap;
-      };
-      await attachChatPhoto({
-        uid,
-        responseRef,
-        usageRef,
-        usageData: usageImagePayload,
-        personaDoc,
-        persona: input.persona,
-        intentId: photoIntentId,
-        scene: photoScene,
-        framing,
-        openai: getOpenAI(),
-        replicate,
-      });
     }
 
     // Bump per-day message counter + lifetime total, stamp lastInteractionAt
@@ -611,7 +549,7 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
       bubbleCount: bubbles.length,
       userFactCandidateCount: parsed.userFactCandidates.length,
       selfFactCandidateCount: parsed.selfFactCandidates.length,
-      hasPhotoIntent: !!photoScene,
+      hasPhotoIntent: !!photo,
     });
 
     return {ok: true, responseId};
@@ -619,10 +557,64 @@ export const chat = onCall<unknown, Promise<ChatResponse>>(
 );
 
 interface StructuredChatOutput {
+  textIfRepeated: string;
   bubbles: string[];
   photoScene: string | null;
+  framing: PhotoFraming;
   userFactCandidates: ChatUserFactCandidate[];
   selfFactCandidates: ChatSelfFactCandidate[];
+}
+
+export async function generateChatReply(
+  openai: OpenAI,
+  uid: string,
+  systemPrompt: string,
+  history: ChatHistoryItem[],
+  userTimezone: string,
+  photosAvailable = true
+) {
+  const messages: Msg[] = [
+    {role: "system", content: systemPrompt},
+    ...history.flatMap((m, i): Msg[] => {
+      const previous = history[i - 1];
+      const marker = previous?.sentAtISO && m.sentAtISO ?
+        gapMarker(previous.sentAtISO, m.sentAtISO, userTimezone) :
+        null;
+      return marker ? [{role: "system", content: marker}, historyMessage(m)] : [historyMessage(m)];
+    }),
+    {role: "system", content: STRUCTURED_OUTPUT_DIRECTIVE},
+  ];
+  const result = await openai.responses.create({
+    model: CHAT_MODEL,
+    input: messages,
+    stream: false,
+    user: uid,
+    reasoning: CHAT_REASONING,
+    text: {
+      format: {
+        type: "json_schema",
+        name: "chat_turn",
+        schema: CHAT_TURN_SCHEMA,
+        strict: true,
+      },
+    },
+  });
+  let reply = parseStructuredOutput(result.output_text ?? "", uid);
+  if (reply?.photoScene) {
+    const distinct = photosAvailable && await isDistinctPhotoPlan(
+      openai, uid, recentPhotoScenes(history, Date.now()), reply.photoScene, reply.framing
+    )
+      .catch((err) => {
+        logger.warn("chat: could not compare photo plans", {uid, err: String(err)});
+        return false;
+      });
+    if (!distinct) reply = textOnlyPhotoReply(reply);
+  }
+  return {id: result.id, reply};
+}
+
+function textOnlyPhotoReply(reply: StructuredChatOutput): StructuredChatOutput {
+  return {...reply, bubbles: [reply.textIfRepeated], photoScene: null, selfFactCandidates: []};
 }
 
 function parseStructuredOutput(raw: string, uid: string): StructuredChatOutput | null {
@@ -648,14 +640,10 @@ function parseStructuredOutput(raw: string, uid: string): StructuredChatOutput |
     }
   }
 
-  let photoScene: string | null = null;
-  const piRaw = o.photoIntent;
-  if (piRaw && typeof piRaw === "object") {
-    const scene = (piRaw as Record<string, unknown>).scene;
-    if (typeof scene === "string" && scene.trim().length > 0) {
-      photoScene = scene.trim();
-    }
-  }
+  const intent = o.photoIntent as {scene?: unknown; textIfRepeated?: unknown} | null;
+  const {scene, framing} = sanitizePhotoScene(typeof intent?.scene === "string" ? intent.scene.trim() : null);
+  const fallback = typeof intent?.textIfRepeated === "string" ? intent.textIfRepeated.trim() : "";
+  if (scene && !fallback) return null;
 
   const userFactCandidates: ChatUserFactCandidate[] = [];
   const ufcRaw = Array.isArray(o.userFactCandidates) ? o.userFactCandidates : [];
@@ -687,7 +675,7 @@ function parseStructuredOutput(raw: string, uid: string): StructuredChatOutput |
     if (selfFactCandidates.length >= 3) break;
   }
 
-  return {bubbles, photoScene, userFactCandidates, selfFactCandidates};
+  return {bubbles, photoScene: scene, framing, userFactCandidates, selfFactCandidates, textIfRepeated: fallback};
 }
 
 function clamp01(n: number): number {
@@ -781,10 +769,12 @@ const STRUCTURED_OUTPUT_DIRECTIVE = [
   "  bubbles: array of {text} objects, 1 to 4 entries. Each text is one chat bubble.",
   "    The text inside is what the user sees. Write naturally, like real texting.",
   "    Don't include the word \"bubble\" in the text. Don't number the bubbles.",
-  "  photoIntent: object {scene} or null. Set when you'd send a photo with this reply.",
-  "    The scene field is a short description (\"at my kitchen counter making coffee, soft morning light\");",
-  "    do NOT describe your face/body/age/outfit (those are locked in automatically).",
-  "    Set photoIntent to null when no photo.",
+  "  photoIntent: null for a text-only reply, including a declined request. Put the actual reply in bubbles.",
+  "    When sending a photo, put the [photo:selfie: ...] or [photo:pov: ...] marker in scene only.",
+  "    Describe the shot. Identity and outfit come from the reference for that setting.",
+  "    In textIfRepeated write one natural text you would send INSTEAD if they've already seen this shot.",
+  "    Answer their latest message in their language. If the request was for another picture, say naturally why you have no fresh shot.",
+  "    This alternative must stand on its own without an attachment or a promise to send one.",
   "  userFactCandidates: array of {text, importance} objects, 0 to 3 entries.",
   "    Decide whether the USER said anything worth remembering long-term: durable preferences,",
   "    names of people in their life, ongoing situations. Importance 0.0 to 1.0.",
@@ -831,9 +821,10 @@ const CHAT_TURN_SCHEMA = {
         {
           type: "object",
           additionalProperties: false,
-          required: ["scene"],
+          required: ["scene", "textIfRepeated"],
           properties: {
             scene: {type: "string", minLength: 4, maxLength: 240},
+            textIfRepeated: {type: "string", minLength: 1, maxLength: 1200},
           },
         },
         {type: "null"},
